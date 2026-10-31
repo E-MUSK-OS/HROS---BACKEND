@@ -1,0 +1,65 @@
+import { Request, Response, NextFunction } from 'express';
+import { Role } from '@prisma/client';
+
+export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      error: { message: 'Authentication required' },
+    });
+    return;
+  }
+
+  if (req.user.role !== Role.ADMIN) {
+    res.status(403).json({
+      success: false,
+      error: { message: 'Access denied. Administrator privileges required.' },
+    });
+    return;
+  }
+
+  next();
+}
+
+export function requireRole(allowedRoles: Role[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        error: { message: 'Authentication required' },
+      });
+      return;
+    }
+
+    if (!allowedRoles.includes(req.user.role)) {
+      res.status(403).json({
+        success: false,
+        error: { message: 'Access denied. Insufficient permissions.' },
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      error: { message: 'Authentication required' },
+    });
+    return;
+  }
+
+  const isSuper = !!req.user.isSuperAdmin;
+  if (!isSuper) {
+    res.status(403).json({
+      success: false,
+      error: { message: 'Access denied. Master Administrator (Super Admin) privileges required.' },
+    });
+    return;
+  }
+
+  next();
+}

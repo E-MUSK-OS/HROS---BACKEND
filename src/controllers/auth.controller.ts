@@ -1,0 +1,765 @@
+import { Request, Response, NextFunction } from 'express';
+import { prisma } from '../database/prisma';
+import { AuthService } from '../services/auth.service';
+import { EmailService } from '../services/email.service';
+import { AuditService } from '../services/audit.service';
+import { SocketService } from '../services/socket.service';
+import { NotificationService } from '../services/notification.service';
+import { UserCodeService } from '../services/userCode.service';
+import { config } from '../config';
+import { Role, AccountStatus, NotificationType } from '@prisma/client';
+
+export class AuthController {
+  // Check if initial admin setup is required
+  static async checkSetupStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const adminCount = await prisma.user.count({
+        where: { role: Role.ADMIN },
+      });
+
+      res.json({
+        success: true,
+        data: {
+          adminExists: adminCount > 0,
+          workspaceName: 'HROS',
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Securely setup the first and only Admin account
+  static async setupFirstAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { fullName, email, password } = req.body;
+
+      // Verify that no Admin exists
+      const existingAdmin = await prisma.user.findFirst({
+        where: { role: Role.ADMIN },
+      });
+
+      if (existingAdmin) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'An Admin account is already configured. HROS allows strictly one active Admin.' },
+        });
+        return;
+      }
+
+      // Check if email already used by another user (case-insensitive)
+      const normalizedEmail = email.toLowerCase().trim();
+      const existingUser = await prisma.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+
+      if (existingUser) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'An account with this email address already exists. Only one account can be created per email address.' },
+        });
+        return;
+      }
+
+      const passwordHash = await AuthService.hashPassword(password);
+
+      const admin = await prisma.user.create({
+        data: {
+          fullName: fullName.trim(),
+          email: normalizedEmail,
+          passwordHash,
+          role: Role.ADMIN,
+          status: AccountStatus.ACTIVE,
+          userCode: null,
+          userCodePrefix: 'ADMIN',
+          department: 'Executive Administration',
+          jobTitle: 'Workspace Administrator',
+        },
+      });
+
+      // Ensure default workspace settings exist
+      await prisma.workspaceSettings.upsert({
+        where: { id: 'default' },
+        create: {
+          id: 'default',
+          workspaceName: 'HROS',
+        },
+        update: {},
+      });
+
+      const token = AuthService.generateToken({
+        userId: admin.id,
+        email: admin.email,
+        role: admin.role,
+        fullName: admin.fullName,
+      });
+
+      res.cookie('token', token, {
+        httpOnly: true,
+        secure: config.env === 'production',
+        sameSite: 'lax',
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      await AuditService.log({
+        actorId: admin.id,
+        action: 'ADMIN_INITIALIZED',
+        entityType: 'USER',
+        entityId: admin.id,
+        metadata: { email: admin.email },
+        req,
+      });
+
+      res.status(201).json({
+        success: true,
+        data: {
+          user: {
+            id: admin.id,
+            email: admin.email,
+            fullName: admin.fullName,
+            role: admin.role,
+            department: admin.department,
+            jobTitle: admin.jobTitle,
+          },
+          token,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Register new account (Admin or User)
+  static async register(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { fullName, email, password, role = 'USER', phone, department, jobTitle } = req.body;
+      const normalizedEmail = email.toLowerCase().trim();
+
+      const existingUser = await prisma.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+
+      const passwordHash = await AuthService.hashPassword(password);
+
+      // ==========================================
+      // SECURITY ENFORCEMENT: Master Admin CANNOT be created via public registration
+      // ==========================================
+      if (role === 'MASTER_ADMIN') {
+        res.status(403).json({
+          success: false,
+          error: {
+            code: 'FORBIDDEN_ACTION',
+            message: 'Master Administrator cannot be registered via public signup. Master Admin initialization is performed through the sovereign setup portal only.',
+          },
+        });
+        return;
+      }
+
+      // Check existing user - enforce strictly one account per email
+      if (existingUser) {
+        if (!existingUser.isApproved) {
+          res.status(400).json({
+            success: false,
+            error: {
+              code: 'ACCOUNT_PENDING_APPROVAL',
+              message: 'A registration request for this email is currently pending authorization from the Master Administrator.',
+            },
+          });
+          return;
+        }
+        res.status(400).json({
+          success: false,
+          error: { message: 'An account with this email address already exists. Only one account can be created per email address.' },
+        });
+        return;
+      }
+
+      // All user registrations require Master Admin authorization before they can log in
+      const requestedRole = role === 'ADMIN' ? Role.ADMIN : Role.USER;
+      const rawToken = AuthService.generateSecureRandomToken();
+
+      const user = await prisma.user.create({
+        data: {
+          fullName: fullName.trim(),
+          email: normalizedEmail,
+          passwordHash,
+          role: requestedRole,
+          status: AccountStatus.INACTIVE,
+          isApproved: false,
+          isSuperAdmin: false,
+          userCode: null,
+          userCodePrefix: UserCodeService.cleanPrefix(fullName.trim().split(/\s+/)[0] || 'COMPANY'),
+          approvalToken: rawToken,
+          phone: phone?.trim() || null,
+          department: department?.trim() || 'General Operations',
+          jobTitle: jobTitle?.trim() || (requestedRole === Role.ADMIN ? 'Administrator' : 'Team Member'),
+        },
+      });
+
+      // Send approval request notification email to Master Admin
+      await EmailService.sendAdminApprovalRequest({
+        applicantName: user.fullName,
+        applicantEmail: user.email,
+        token: rawToken,
+        phone: user.phone,
+        department: user.department,
+        jobTitle: user.jobTitle,
+      });
+
+      // Notify Master Admins with real-time alert and persistent registration notification
+      const masterAdmins = await prisma.user.findMany({
+        where: { isSuperAdmin: true, status: 'ACTIVE' },
+        select: { id: true },
+      });
+
+      if (masterAdmins.length > 0) {
+        SocketService.notifyMasterAdmins('admin_approval_requested', {
+          applicantId: user.id,
+          fullName: user.fullName,
+          email: user.email,
+          department: user.department,
+          jobTitle: user.jobTitle,
+          requestedRole: user.role,
+          requestedAt: user.createdAt,
+        });
+
+        const masterAdminIds = masterAdmins.map((m) => m.id);
+        await NotificationService.notifyMany(masterAdminIds, {
+          type: NotificationType.USER_REGISTRATION,
+          title: '👤 New Registration Request',
+          message: `${user.fullName} (${user.email}) submitted a registration request. Master Admin review and approval required.`,
+          link: '/master-admin',
+          priority: 'URGENT',
+        }).catch((err: any) => {
+          console.warn('[Registration Request Notification Error]:', err.message);
+        });
+      }
+
+      await AuditService.log({
+        actorId: user.id,
+        action: 'REGISTRATION_REQUESTED',
+        entityType: 'USER',
+        entityId: user.id,
+        metadata: { email: user.email, requestedRole: user.role },
+        req,
+      });
+
+      res.status(201).json({
+        success: true,
+        data: {
+          requiresApproval: true,
+          message: 'Registration submitted successfully! Your account request has been forwarded to the Master Administrator for review. You will be able to log in once your account has been approved.',
+          user: {
+            id: user.id,
+            email: user.email,
+            fullName: user.fullName,
+            role: user.role,
+            isSuperAdmin: false,
+          },
+        },
+      });
+      return;
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Handle direct approval link from email (GET /api/auth/approve-admin)
+  static async handleAdminApprovalByLink(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const token = req.query.token as string;
+      const action = (req.query.action as string) || 'approve';
+
+      if (!token) {
+        res.redirect(`${config.frontendUrl}/admin-approval?status=missing_token`);
+        return;
+      }
+
+      const user = await prisma.user.findFirst({
+        where: { approvalToken: token },
+      });
+
+      if (!user) {
+        res.redirect(`${config.frontendUrl}/admin-approval?status=invalid_or_expired`);
+        return;
+      }
+
+      if (action === 'approve') {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            isApproved: true,
+            status: AccountStatus.ACTIVE,
+            approvalToken: null,
+            approvedAt: new Date(),
+          },
+        });
+
+        // Send confirmation to applicant
+        await EmailService.sendAdminApprovalGranted({
+          to: user.email,
+          userName: user.fullName,
+        });
+
+        await AuditService.log({
+          actorId: user.id,
+          action: 'ADMIN_REQUEST_APPROVED',
+          entityType: 'USER',
+          entityId: user.id,
+          metadata: { email: user.email, approvedBy: '0107hros@gmail.com' },
+          req,
+        });
+
+        res.redirect(
+          `${config.frontendUrl}/admin-approval?status=approved&email=${encodeURIComponent(user.email)}&name=${encodeURIComponent(user.fullName)}`
+        );
+        return;
+      }
+
+      if (action === 'reject') {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            isApproved: false,
+            status: AccountStatus.SUSPENDED,
+            approvalToken: null,
+          },
+        });
+
+        await AuditService.log({
+          actorId: user.id,
+          action: 'ADMIN_REQUEST_REJECTED',
+          entityType: 'USER',
+          entityId: user.id,
+          metadata: { email: user.email, rejectedBy: '0107hros@gmail.com' },
+          req,
+        });
+
+        res.redirect(`${config.frontendUrl}/admin-approval?status=rejected&email=${encodeURIComponent(user.email)}`);
+        return;
+      }
+
+      res.redirect(`${config.frontendUrl}/admin-approval?status=unknown_action`);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Login
+  static async login(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email, password } = req.body;
+      const normalizedEmail = email.toLowerCase().trim();
+
+      const user = await prisma.user.findUnique({
+        where: { email: normalizedEmail },
+      });
+
+      if (!user) {
+        res.status(401).json({
+          success: false,
+          error: { message: 'Invalid email or password.' },
+        });
+        return;
+      }
+
+      const isValidPassword = await AuthService.comparePassword(password, user.passwordHash);
+      if (!isValidPassword) {
+        res.status(401).json({
+          success: false,
+          error: { message: 'Invalid email or password.' },
+        });
+        return;
+      }
+
+      // Check if user requires authorization from Master Admin
+      const isSuperAdmin = !!user.isSuperAdmin;
+
+      if (!user.isApproved && !isSuperAdmin) {
+        res.status(403).json({
+          success: false,
+          error: {
+            code: 'ACCOUNT_PENDING_APPROVAL',
+            message: 'Your registration request is pending approval from the Master Administrator. You will be able to log in once approval has been granted.',
+          },
+        });
+        return;
+      }
+
+      if (user.status !== AccountStatus.ACTIVE) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Your account is currently inactive. Please contact your workspace administrator.' },
+        });
+        return;
+      }
+
+      const token = AuthService.generateToken({
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        fullName: user.fullName,
+        isSuperAdmin,
+        adminId: user.adminId,
+      });
+
+      res.cookie('token', token, {
+        httpOnly: true,
+        secure: config.env === 'production',
+        sameSite: 'lax',
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      await AuditService.log({
+        actorId: user.id,
+        action: 'USER_LOGIN',
+        entityType: 'USER',
+        entityId: user.id,
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          user: {
+            id: user.id,
+            email: user.email,
+            fullName: user.fullName,
+            userCode: user.userCode,
+            userCodePrefix: user.userCodePrefix,
+            role: user.role,
+            isSuperAdmin,
+            department: user.department,
+            jobTitle: user.jobTitle,
+            avatarUrl: user.avatarUrl,
+          },
+          token,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Logout
+  static async logout(req: Request, res: Response): Promise<void> {
+    res.clearCookie('token');
+    res.json({
+      success: true,
+      data: { message: 'Logged out successfully.' },
+    });
+  }
+
+  // Current authenticated user session
+  static async me(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) {
+        res.status(401).json({
+          success: false,
+          error: { message: 'Not authenticated' },
+        });
+        return;
+      }
+
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.userId },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          userCode: true,
+          userCodePrefix: true,
+          role: true,
+          status: true,
+          department: true,
+          jobTitle: true,
+          phone: true,
+          avatarUrl: true,
+          timezone: true,
+          notificationPreferences: true,
+          isSuperAdmin: true,
+          createdAt: true,
+        },
+      });
+
+      if (!user) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'User not found' },
+        });
+        return;
+      }
+
+      const settings = await prisma.workspaceSettings.findFirst({
+        where: { id: 'default' },
+      });
+
+      const token = AuthService.generateToken({
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        fullName: user.fullName,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          user,
+          workspace: settings || { workspaceName: 'HROS' },
+          token,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Change password
+  static async changePassword(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      if (!req.user) {
+        res.status(401).json({ success: false, error: { message: 'Not authenticated' } });
+        return;
+      }
+
+      const { currentPassword, newPassword } = req.body;
+
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.userId },
+      });
+
+      if (!user) {
+        res.status(404).json({ success: false, error: { message: 'User not found' } });
+        return;
+      }
+
+      const isMatch = await AuthService.comparePassword(currentPassword, user.passwordHash);
+      if (!isMatch) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Current password is incorrect.' },
+        });
+        return;
+      }
+
+      const newHash = await AuthService.hashPassword(newPassword);
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { passwordHash: newHash },
+      });
+
+      await AuditService.log({
+        actorId: user.id,
+        action: 'PASSWORD_CHANGED',
+        entityType: 'USER',
+        entityId: user.id,
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { message: 'Password updated successfully.' },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Request password reset OTP email
+  static async forgotPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email } = req.body;
+      if (!email) {
+        res.status(400).json({ success: false, error: { message: 'Email address is required.' } });
+        return;
+      }
+
+      const normalizedEmail = email.toLowerCase().trim();
+
+      const user = await prisma.user.findUnique({
+        where: { email: normalizedEmail },
+      });
+
+      // Avoid account enumeration: always return success message if user doesn't exist
+      if (!user || user.status !== AccountStatus.ACTIVE) {
+        if (user && !user.isApproved) {
+          res.status(403).json({
+            success: false,
+            error: {
+              code: 'ADMIN_PENDING_APPROVAL',
+              message: 'Your account is currently pending administrator authorization from 0107hros@gmail.com.',
+            },
+          });
+          return;
+        }
+
+        res.json({
+          success: true,
+          data: { message: 'If an active account exists with that email, a 6-digit OTP has been sent.' },
+        });
+        return;
+      }
+
+      // Invalidate any previous reset tokens for this user
+      await prisma.passwordResetToken.deleteMany({
+        where: { userId: user.id },
+      });
+
+      // Generate 6-digit numeric OTP and hash with email for uniqueness
+      const otp = AuthService.generateOtp();
+      const tokenHash = AuthService.hashToken(`${normalizedEmail}:${otp}`);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+
+      await prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash,
+          expiresAt,
+        },
+      });
+
+      // Send OTP to user's or admin's registered email
+      await EmailService.sendPasswordResetOtp({
+        to: user.email,
+        userName: user.fullName,
+        otp,
+        expiresMinutes: 10,
+        role: user.role,
+      });
+
+      await AuditService.log({
+        actorId: user.id,
+        action: 'PASSWORD_RESET_OTP_REQUESTED',
+        entityType: 'USER',
+        entityId: user.id,
+        metadata: { email: user.email },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          message: `A 6-digit verification code has been dispatched to ${user.email}.`,
+          email: user.email,
+          expiresInSeconds: 600,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Verify 6-digit OTP code before proceeding
+  static async verifyOtp(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email, otp } = req.body;
+      if (!email || !otp) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Registered email and 6-digit OTP are required.' },
+        });
+        return;
+      }
+
+      const normalizedEmail = email.toLowerCase().trim();
+      const cleanOtp = otp.toString().trim();
+      const tokenHash = AuthService.hashToken(`${normalizedEmail}:${cleanOtp}`);
+
+      const resetRecord = await prisma.passwordResetToken.findUnique({
+        where: { tokenHash },
+        include: { user: true },
+      });
+
+      if (!resetRecord || resetRecord.usedAt || resetRecord.expiresAt < new Date()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'The OTP code is invalid or has expired. Please request a new code.' },
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: {
+          valid: true,
+          message: 'OTP verified successfully. You may proceed with setting your new password.',
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Reset password using OTP or Token
+  static async resetPassword(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email, otp, token, newPassword } = req.body;
+
+      if (!newPassword || newPassword.length < 6) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Password must be at least 6 characters long.' },
+        });
+        return;
+      }
+
+      let tokenHash: string | null = null;
+
+      if (otp && email) {
+        const normalizedEmail = email.toLowerCase().trim();
+        const cleanOtp = otp.toString().trim();
+        tokenHash = AuthService.hashToken(`${normalizedEmail}:${cleanOtp}`);
+      } else if (token) {
+        tokenHash = AuthService.hashToken(token);
+      } else {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Please provide your email and the 6-digit OTP code.' },
+        });
+        return;
+      }
+
+      const resetRecord = await prisma.passwordResetToken.findUnique({
+        where: { tokenHash },
+        include: { user: true },
+      });
+
+      if (!resetRecord || resetRecord.usedAt || resetRecord.expiresAt < new Date()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'The verification code is invalid, expired, or has already been used.' },
+        });
+        return;
+      }
+
+      const newHash = await AuthService.hashPassword(newPassword);
+
+      // Invalidate token and update password in transaction
+      await prisma.$transaction([
+        prisma.user.update({
+          where: { id: resetRecord.userId },
+          data: { passwordHash: newHash },
+        }),
+        prisma.passwordResetToken.update({
+          where: { id: resetRecord.id },
+          data: { usedAt: new Date() },
+        }),
+      ]);
+
+      await AuditService.log({
+        actorId: resetRecord.userId,
+        action: 'PASSWORD_RESET_COMPLETED',
+        entityType: 'USER',
+        entityId: resetRecord.userId,
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { message: 'Your password has been successfully reset. You can now log in.' },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+}

@@ -1,0 +1,567 @@
+import { Request, Response, NextFunction } from 'express';
+import { prisma } from '../database/prisma';
+import { AuthService } from '../services/auth.service';
+import { EmailService } from '../services/email.service';
+import { AuditService } from '../services/audit.service';
+import { SocketService } from '../services/socket.service';
+import { config } from '../config';
+import { UserCodeService } from '../services/userCode.service';
+import { InvitationStatus, Role, AccountStatus } from '@prisma/client';
+
+export class InvitationController {
+  // Admin: Get next sequential User Code preview (e.g. KAPIL-02)
+  static async getNextCode(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const adminId = req.user?.userId || '';
+      const prefix = await UserCodeService.resolveAdminPrefix(adminId);
+      const userCode = await UserCodeService.getNextUserCodeForAdmin(adminId);
+      res.json({
+        success: true,
+        data: { userCode, prefix },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Send employee invitation
+  static async createInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email, department, jobTitle, userCode: customUserCode } = req.body;
+      const normalizedEmail = email.toLowerCase().trim();
+
+      // Check if user already exists with this email (case-insensitive)
+      const existingUser = await prisma.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+
+      if (existingUser) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'An account with this email address already exists. Only one account can be created per email address.' },
+        });
+        return;
+      }
+
+      // Check if there is an active pending invitation
+      const existingPending = await prisma.invitation.findFirst({
+        where: {
+          email: { equals: normalizedEmail, mode: 'insensitive' },
+          status: InvitationStatus.PENDING,
+          expiresAt: { gt: new Date() },
+        },
+      });
+
+      if (existingPending) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'An active invitation is already pending for this email. You can choose to resend it.' },
+        });
+        return;
+      }
+
+      // Generate cryptographically secure token & hash
+      const rawToken = AuthService.generateSecureRandomToken();
+      const tokenHash = AuthService.hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+
+      // Determine and validate unique User Code (e.g. KAPIL-01, KAPIL-02, ...)
+      let finalUserCode = customUserCode?.trim()?.toUpperCase();
+      if (finalUserCode) {
+        const isAvailable = await UserCodeService.isCodeAvailable(finalUserCode);
+        if (!isAvailable) {
+          res.status(400).json({
+            success: false,
+            error: { message: `User Code "${finalUserCode}" is already in use. Please enter a unique code or leave blank to auto-generate.` },
+          });
+          return;
+        }
+      } else {
+        const adminId = req.user?.userId || '';
+        finalUserCode = await UserCodeService.getNextUserCodeForAdmin(adminId);
+      }
+
+      const invitation = await prisma.invitation.create({
+        data: {
+          email: normalizedEmail,
+          tokenHash,
+          role: Role.USER, // Mandatory: invitations always create USER accounts
+          department: department?.trim() || null,
+          jobTitle: jobTitle?.trim() || null,
+          userCode: finalUserCode,
+          status: InvitationStatus.PENDING,
+          expiresAt,
+          invitedById: req.user!.userId,
+        },
+      });
+
+      // Send email
+      const emailResult = await EmailService.sendWorkspaceInvitation({
+        to: normalizedEmail,
+        inviterName: req.user!.fullName,
+        token: rawToken,
+        department: invitation.department,
+        jobTitle: invitation.jobTitle,
+        userCode: invitation.userCode,
+        expiresAt,
+      });
+
+      await AuditService.log({
+        actorId: req.user!.userId,
+        action: 'INVITATION_SENT',
+        entityType: 'INVITATION',
+        entityId: invitation.id,
+        metadata: {
+          recipientEmail: normalizedEmail,
+          userCode: invitation.userCode,
+          department: invitation.department,
+          emailDeliveryStatus: emailResult.accepted ? 'ACCEPTED' : 'FAILED',
+        },
+        req,
+      });
+
+      res.status(201).json({
+        success: true,
+        data: {
+          invitation: {
+            id: invitation.id,
+            email: invitation.email,
+            userCode: invitation.userCode,
+            department: invitation.department,
+            jobTitle: invitation.jobTitle,
+            status: invitation.status,
+            expiresAt: invitation.expiresAt,
+            createdAt: invitation.createdAt,
+          },
+          emailDelivery: {
+            accepted: emailResult.accepted,
+            messageId: emailResult.messageId,
+            error: emailResult.error,
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: List all invitations with search, status filter, and pagination
+  static async listInvitations(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const user = req.user!;
+      const page = parseInt(req.query.page as string) || 1;
+      const limit = parseInt(req.query.limit as string) || 20;
+      const status = req.query.status as string | undefined;
+      const rawSearch = req.query.search as string | undefined;
+      const search = rawSearch && rawSearch !== 'undefined' ? rawSearch.trim() : '';
+
+      const andConditions: any[] = [];
+
+      // Multi-tenant Company Isolation
+      if (!user.isSuperAdmin) {
+        andConditions.push({ invitedById: user.userId });
+      }
+
+      if (status && status !== 'undefined' && Object.values(InvitationStatus).includes(status as InvitationStatus)) {
+        andConditions.push({ status: status as InvitationStatus });
+      }
+      if (search) {
+        andConditions.push({
+          OR: [
+            { email: { contains: search, mode: 'insensitive' } },
+            { userCode: { contains: search, mode: 'insensitive' } },
+            { department: { contains: search, mode: 'insensitive' } },
+            { jobTitle: { contains: search, mode: 'insensitive' } },
+          ],
+        });
+      }
+
+      const where: any = andConditions.length > 0 ? { AND: andConditions } : {};
+
+      const [total, invitations] = await Promise.all([
+        prisma.invitation.count({ where }),
+        prisma.invitation.findMany({
+          where,
+          select: {
+            id: true,
+            email: true,
+            userCode: true,
+            department: true,
+            jobTitle: true,
+            status: true,
+            expiresAt: true,
+            acceptedAt: true,
+            createdAt: true,
+            invitedBy: {
+              select: { id: true, fullName: true, email: true },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          invitations,
+          pagination: {
+            page,
+            limit,
+            total,
+            pages: Math.ceil(total / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Resend invitation (generates new token & invalidates prior one)
+  static async resendInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { id },
+      });
+
+      if (!invitation) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Invitation not found' },
+        });
+        return;
+      }
+
+      // Multi-tenant verification
+      if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. You can only resend invitations sent by your company.' },
+        });
+        return;
+      }
+
+      if (invitation.status === InvitationStatus.ACCEPTED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Cannot resend an invitation that has already been accepted.' },
+        });
+        return;
+      }
+
+      // Generate fresh token
+      const rawToken = AuthService.generateSecureRandomToken();
+      const tokenHash = AuthService.hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+      const updated = await prisma.invitation.update({
+        where: { id },
+        data: {
+          tokenHash,
+          status: InvitationStatus.PENDING,
+          expiresAt,
+        },
+      });
+
+      const emailResult = await EmailService.sendWorkspaceInvitation({
+        to: updated.email,
+        inviterName: req.user!.fullName,
+        token: rawToken,
+        department: updated.department,
+        jobTitle: updated.jobTitle,
+        userCode: updated.userCode,
+        expiresAt,
+      });
+
+      await AuditService.log({
+        actorId: req.user!.userId,
+        action: 'INVITATION_RESENT',
+        entityType: 'INVITATION',
+        entityId: updated.id,
+        metadata: { email: updated.email },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          message: 'Invitation resent successfully.',
+          invitation: {
+            id: updated.id,
+            email: updated.email,
+            status: updated.status,
+            expiresAt: updated.expiresAt,
+          },
+          emailDelivery: {
+            accepted: emailResult.accepted,
+            messageId: emailResult.messageId,
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Cancel invitation
+  static async cancelInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { id },
+      });
+
+      if (!invitation) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Invitation not found' },
+        });
+        return;
+      }
+
+      // Multi-tenant verification
+      if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. You can only cancel invitations sent by your company.' },
+        });
+        return;
+      }
+
+      if (invitation.status === InvitationStatus.ACCEPTED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Cannot cancel an accepted invitation.' },
+        });
+        return;
+      }
+
+      const cancelled = await prisma.invitation.update({
+        where: { id },
+        data: { status: InvitationStatus.CANCELLED },
+      });
+
+      await AuditService.log({
+        actorId: req.user!.userId,
+        action: 'INVITATION_CANCELLED',
+        entityType: 'INVITATION',
+        entityId: id,
+        metadata: { email: invitation.email },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { message: 'Invitation has been cancelled.', invitation: cancelled },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Public: Validate invitation token when user clicks link
+  static async validateInvitationToken(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { token } = req.body;
+      if (!token) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Token is required' },
+        });
+        return;
+      }
+
+      const tokenHash = AuthService.hashToken(token);
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { tokenHash },
+        include: {
+          invitedBy: {
+            select: { fullName: true },
+          },
+        },
+      });
+
+      if (!invitation) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Invalid invitation link.' },
+        });
+        return;
+      }
+
+      if (invitation.status === InvitationStatus.ACCEPTED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'This invitation has already been used and accepted.' },
+        });
+        return;
+      }
+
+      if (invitation.status === InvitationStatus.CANCELLED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'This invitation has been cancelled by the workspace administrator.' },
+        });
+        return;
+      }
+
+      if (invitation.expiresAt < new Date()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'This invitation link has expired. Please ask your administrator to resend it.' },
+        });
+        return;
+      }
+
+      // Safe return - does not expose token hashes
+      res.json({
+        success: true,
+        data: {
+          email: invitation.email,
+          userCode: invitation.userCode,
+          department: invitation.department,
+          jobTitle: invitation.jobTitle,
+          inviterName: invitation.invitedBy?.fullName || 'Workspace Admin',
+          workspaceName: 'HROS',
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Public: Complete registration and accept invitation
+  static async acceptInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { token, fullName, password, phone, department, jobTitle, timezone } = req.body;
+
+      if (!token || !fullName || !password) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Full name, password, and invitation token are required.' },
+        });
+        return;
+      }
+
+      const tokenHash = AuthService.hashToken(token);
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { tokenHash },
+      });
+
+      if (!invitation || invitation.status !== InvitationStatus.PENDING) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Invitation is invalid, cancelled, or already accepted.' },
+        });
+        return;
+      }
+
+      if (invitation.expiresAt < new Date()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Invitation has expired.' },
+        });
+        return;
+      }
+
+      // Prevent duplicate account (strictly one account per email)
+      const normalizedEmail = invitation.email.toLowerCase().trim();
+      const existingUser = await prisma.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+
+      if (existingUser) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'An account with this email address already exists. Only one account can be created per email address.' },
+        });
+        return;
+      }
+
+      const passwordHash = await AuthService.hashPassword(password);
+
+      // Determine userCode: prefer invitation.userCode, or generate next sequential code
+      const userCodeToAssign = invitation.userCode || (await UserCodeService.getNextUserCode());
+
+      // Transactional: Create User with USER role, mark invitation ACCEPTED
+      const [newUser] = await prisma.$transaction([
+        prisma.user.create({
+          data: {
+            email: invitation.email, // Bound strictly to invitation email
+            fullName: fullName.trim(),
+            passwordHash,
+            role: Role.USER, // Mandatory USER role
+            status: AccountStatus.ACTIVE,
+            userCode: userCodeToAssign,
+            phone: phone || null,
+            department: department || invitation.department || null,
+            jobTitle: jobTitle || invitation.jobTitle || null,
+            timezone: timezone || 'UTC',
+            adminId: invitation.invitedById,
+          },
+        }),
+        prisma.invitation.update({
+          where: { id: invitation.id },
+          data: {
+            status: InvitationStatus.ACCEPTED,
+            acceptedAt: new Date(),
+            userCode: userCodeToAssign,
+          },
+        }),
+      ]);
+
+      const authToken = AuthService.generateToken({
+        userId: newUser.id,
+        email: newUser.email,
+        role: newUser.role,
+        fullName: newUser.fullName,
+      });
+
+      res.cookie('token', authToken, {
+        httpOnly: true,
+        secure: config.env === 'production',
+        sameSite: 'lax',
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      await AuditService.log({
+        actorId: newUser.id,
+        action: 'INVITATION_ACCEPTED',
+        entityType: 'USER',
+        entityId: newUser.id,
+        metadata: { email: newUser.email },
+        req,
+      });
+
+      // Real-time WebSocket emission to company workspace & Master Admin
+      SocketService.notifyCompany(invitation.invitedById, 'team:member_joined', newUser);
+
+      res.status(201).json({
+        success: true,
+        data: {
+          user: {
+            id: newUser.id,
+            email: newUser.email,
+            fullName: newUser.fullName,
+            userCode: newUser.userCode,
+            role: newUser.role,
+            department: newUser.department,
+            jobTitle: newUser.jobTitle,
+          },
+          token: authToken,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+}

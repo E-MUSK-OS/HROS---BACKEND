@@ -1,0 +1,259 @@
+import { Server as HttpServer } from 'http';
+import { Server, Socket } from 'socket.io';
+import { AuthService, TokenPayload } from './auth.service';
+import { prisma } from '../database/prisma';
+import { NotificationType } from '@prisma/client';
+import { config } from '../config';
+
+interface AuthenticatedSocket extends Socket {
+  user?: TokenPayload;
+}
+
+export class SocketService {
+  private static io: Server | null = null;
+  private static onlineUsers = new Map<string, Set<string>>(); // userId -> Set of socketIds
+
+  static init(server: HttpServer): Server {
+    this.io = new Server(server, {
+      cors: {
+        origin: (origin, callback) => {
+          if (!origin) return callback(null, true);
+          if (
+            config.corsOrigins.includes(origin) ||
+            config.env === 'development' ||
+            origin.includes('localhost') ||
+            origin.includes('127.0.0.1')
+          ) {
+            return callback(null, true);
+          }
+          return callback(new Error(`CORS blocked for origin: ${origin}`));
+        },
+        credentials: true,
+      },
+    });
+
+    // Authentication middleware
+    this.io.use((socket: AuthenticatedSocket, next) => {
+      let token =
+        socket.handshake.auth?.token ||
+        (socket.handshake.headers?.authorization?.replace('Bearer ', ''));
+
+      // If token not in auth or Authorization header, extract from cookies
+      if (!token && socket.handshake.headers?.cookie) {
+        const rawCookies = socket.handshake.headers.cookie;
+        const cookiePairs = rawCookies.split(';');
+        for (const pair of cookiePairs) {
+          const [name, val] = pair.trim().split('=');
+          if (name === 'token' && val) {
+            token = decodeURIComponent(val);
+            break;
+          }
+        }
+      }
+
+      if (!token) {
+        return next(new Error('Authentication required for WebSocket connection'));
+      }
+
+      const decoded = AuthService.verifyToken(token);
+      if (!decoded) {
+        return next(new Error('Invalid or expired token'));
+      }
+
+      socket.user = decoded;
+      next();
+    });
+
+    this.io.on('connection', (socket: AuthenticatedSocket) => {
+      const user = socket.user;
+      if (!user) {
+        socket.disconnect();
+        return;
+      }
+
+      // Track online user presence
+      const userSockets = this.onlineUsers.get(user.userId) || new Set<string>();
+      const wasOffline = userSockets.size === 0;
+      userSockets.add(socket.id);
+      this.onlineUsers.set(user.userId, userSockets);
+
+      // Join user to personal room for direct notifications
+      socket.join(`user:${user.userId}`);
+      console.log(`[Socket] User connected: ${user.fullName} (${user.userId})`);
+
+      // Real-time multi-tenant and governance rooms
+      if (user.isSuperAdmin) {
+        socket.join('room:master_admin');
+      }
+
+      if (user.role === 'ADMIN') {
+        socket.join('room:company_admins');
+        socket.join(`company:${user.userId}`);
+      } else if (user.adminId) {
+        socket.join(`company:${user.adminId}`);
+      }
+
+      socket.join('room:workspace');
+
+      // Send initial list of all online users to this socket
+      socket.emit('online_users', Array.from(this.onlineUsers.keys()));
+
+      // If user just transitioned to online, notify everyone
+      if (wasOffline) {
+        this.io?.emit('user_online', { userId: user.userId, fullName: user.fullName });
+      }
+
+      // Handle joining conversation rooms
+      socket.on('join_conversation', async (conversationId: string) => {
+        try {
+          // Verify user is a member of this conversation or is Admin
+          const membership = await prisma.conversationMembership.findUnique({
+            where: {
+              conversationId_userId: {
+                conversationId,
+                userId: user.userId,
+              },
+            },
+          });
+
+          if (membership || user.role === 'ADMIN') {
+            socket.join(`conversation:${conversationId}`);
+            socket.emit('joined_conversation', { conversationId });
+          } else {
+            socket.emit('error', { message: 'Unauthorized conversation room' });
+          }
+        } catch (err) {
+          socket.emit('error', { message: 'Failed to join conversation room' });
+        }
+      });
+
+      socket.on('leave_conversation', (conversationId: string) => {
+        socket.leave(`conversation:${conversationId}`);
+      });
+
+      // Typing indicators
+      socket.on('typing', ({ conversationId, isTyping }: { conversationId: string; isTyping: boolean }) => {
+        socket.to(`conversation:${conversationId}`).emit('user_typing', {
+          conversationId,
+          userId: user.userId,
+          fullName: user.fullName,
+          isTyping,
+        });
+      });
+
+      // Real-time message seen / read acknowledgement
+      socket.on('mark_seen', async ({ conversationId }: { conversationId: string }) => {
+        try {
+          if (!conversationId) return;
+
+          await prisma.conversationMembership.updateMany({
+            where: { conversationId, userId: user.userId },
+            data: { lastReadAt: new Date() },
+          });
+
+          const updated = await prisma.message.updateMany({
+            where: {
+              conversationId,
+              senderId: { not: user.userId },
+              isSeen: false,
+            },
+            data: {
+              isSeen: true,
+              seenAt: new Date(),
+            },
+          });
+
+          if (updated.count > 0) {
+            socket.to(`conversation:${conversationId}`).emit('messages_seen', {
+              conversationId,
+              readerId: user.userId,
+              seenAt: new Date(),
+            });
+          }
+
+          // Automatically delete CHAT_MESSAGE notifications for this conversation since it was seen
+          await prisma.notification.deleteMany({
+            where: {
+              userId: user.userId,
+              type: NotificationType.CHAT_MESSAGE,
+              link: { contains: conversationId },
+            },
+          }).catch(() => {});
+
+          const unreadCount = await prisma.notification.count({
+            where: { userId: user.userId, isRead: false },
+          });
+          SocketService.notifyUser(user.userId, 'unread_count', { unreadCount });
+        } catch (err) {
+          // ignore transient socket error
+        }
+      });
+
+      socket.on('disconnect', () => {
+        console.log(`[Socket] User disconnected: ${user.fullName}`);
+        const sockets = this.onlineUsers.get(user.userId);
+        if (sockets) {
+          sockets.delete(socket.id);
+          if (sockets.size === 0) {
+            this.onlineUsers.delete(user.userId);
+            this.io?.emit('user_offline', { userId: user.userId });
+          }
+        }
+      });
+    });
+
+    return this.io;
+  }
+
+  static getIO(): Server | null {
+    return this.io;
+  }
+
+  static getOnlineUserIds(): string[] {
+    return Array.from(this.onlineUsers.keys());
+  }
+
+  static isUserOnline(userId: string): boolean {
+    return this.onlineUsers.has(userId);
+  }
+
+  static notifyUser(userId: string, event: string, payload: any): void {
+    if (this.io) {
+      this.io.to(`user:${userId}`).emit(event, payload);
+    }
+  }
+
+  static notifyMasterAdmins(event: string, payload: any): void {
+    if (this.io) {
+      this.io.to('room:master_admin').emit(event, payload);
+    }
+  }
+
+  static notifyCompany(adminId: string | null | undefined, event: string, payload: any): void {
+    if (this.io) {
+      if (adminId) {
+        this.io.to(`company:${adminId}`).emit(event, payload);
+        this.io.to(`user:${adminId}`).emit(event, payload);
+      }
+      this.io.to('room:master_admin').emit(event, payload);
+    }
+  }
+
+  static notifyWorkspace(event: string, payload: any): void {
+    if (this.io) {
+      this.io.to('room:workspace').emit(event, payload);
+    }
+  }
+
+  static broadcastToConversation(conversationId: string, event: string, payload: any): void {
+    if (this.io) {
+      this.io.to(`conversation:${conversationId}`).emit(event, payload);
+    }
+  }
+
+  static broadcastToAll(event: string, payload: any): void {
+    if (this.io) {
+      this.io.emit(event, payload);
+    }
+  }
+}

@@ -1,0 +1,6 @@
+node_modules
+dist
+uploads
+*.log
+coverage
+.DS_Store
