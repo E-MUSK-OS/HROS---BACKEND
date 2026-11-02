@@ -43,6 +43,7 @@ router.get('/next-code', requireAuth, requireAdmin, InvitationController.getNext
 router.get('/', requireAuth, requireAdmin, InvitationController.listInvitations);
 router.post('/:id/resend', requireAuth, requireAdmin, invitationLimiter, InvitationController.resendInvitation);
 router.post('/:id/cancel', requireAuth, requireAdmin, InvitationController.cancelInvitation);
+router.delete('/:id', requireAuth, requireAdmin, InvitationController.deleteInvitation);
 
 // Public endpoints for recipient onboarding
 router.post(

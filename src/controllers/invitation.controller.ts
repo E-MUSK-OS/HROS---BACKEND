@@ -383,6 +383,55 @@ export class InvitationController {
     }
   }
 
+  // Admin: Delete invitation permanently
+  static async deleteInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { id },
+      });
+
+      if (!invitation) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Invitation not found' },
+        });
+        return;
+      }
+
+      // Multi-tenant verification
+      if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. You can only delete invitations sent by your company.' },
+        });
+        return;
+      }
+
+      await prisma.invitation.delete({
+        where: { id },
+      });
+
+      await AuditService.log({
+        actorId: req.user!.userId,
+        action: 'INVITATION_DELETED',
+        entityType: 'INVITATION',
+        entityId: id,
+        metadata: { email: invitation.email, userCode: invitation.userCode },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { message: 'Invitation deleted successfully.' },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   // Public: Validate invitation token when user clicks link
   static async validateInvitationToken(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
