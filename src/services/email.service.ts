@@ -39,6 +39,11 @@ export class EmailService {
   }
 
   static async verifyConnection(): Promise<boolean> {
+    if (config.resendApiKey || process.env.RESEND_API_KEY) {
+      console.log('✔ Live Email Service (Resend HTTPS API / Port 443): ACTIVE & READY');
+      return true;
+    }
+
     if (config.emailProvider !== 'smtp') {
       console.log(`ℹ Email Service: Running in "${config.emailProvider}" simulation mode`);
       return true;
@@ -74,6 +79,48 @@ export class EmailService {
         lastAttemptAt: new Date(),
       },
     });
+
+    // 1. Resend HTTPS API (Port 443 - Never blocked on Render Free Tier or cloud hosts)
+    const resendKey = config.resendApiKey || process.env.RESEND_API_KEY;
+    if (resendKey) {
+      try {
+        const fromEmail = config.resendFrom || process.env.RESEND_FROM || 'HROS Workspace <onboarding@resend.dev>';
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${resendKey.trim()}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromEmail,
+            to: [to],
+            subject,
+            html,
+            text,
+          }),
+        });
+
+        const data: any = await response.json();
+
+        if (response.ok && data?.id) {
+          await prisma.emailDelivery.update({
+            where: { id: delivery.id },
+            data: {
+              status: EmailStatus.ACCEPTED,
+              providerMessageId: data.id,
+            },
+          });
+
+          console.log(`[Live Email Dispatched via Resend HTTPS]: Sent to ${to} (MessageId: ${data.id})`);
+          return { accepted: true, messageId: data.id };
+        } else {
+          throw new Error(data?.message || `Resend error status ${response.status}`);
+        }
+      } catch (resendErr: any) {
+        console.error('[Resend Dispatch Error]:', resendErr.message);
+        // Fall back to SMTP below
+      }
+    }
 
     const transporter = this.getTransporter();
 

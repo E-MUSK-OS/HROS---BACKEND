@@ -20,8 +20,10 @@ export const config = {
   cookieSecret: process.env.COOKIE_SECRET || 'hros-cookie-secret-key-32chars',
 
   // Email
-  emailProvider: process.env.EMAIL_PROVIDER || 'log', // 'smtp' | 'log'
+  emailProvider: process.env.EMAIL_PROVIDER || 'smtp', // 'smtp' | 'resend' | 'log'
   emailFrom: process.env.EMAIL_FROM || 'HROS Workspace <notifications@hros.workspace>',
+  resendApiKey: process.env.RESEND_API_KEY || '',
+  resendFrom: process.env.RESEND_FROM || 'HROS Workspace <onboarding@resend.dev>',
   smtp: {
     host: process.env.SMTP_HOST || 'localhost',
     port: parseInt(process.env.SMTP_PORT || '587', 10),
