@@ -26,6 +26,12 @@ export class EmailService {
           user: config.smtp.user,
           pass: config.smtp.password,
         },
+        pool: true,
+        maxConnections: 3,
+        maxMessages: 100,
+        connectionTimeout: 10000,
+        greetingTimeout: 5000,
+        socketTimeout: 15000,
       });
       return this.transporter;
     }

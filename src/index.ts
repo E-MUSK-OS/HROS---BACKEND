@@ -3,7 +3,7 @@ import http from 'http';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import { config } from './config';
+import { config, isAllowedOrigin } from './config';
 import apiRouter from './routes';
 import { errorHandler } from './middlewares/error.middleware';
 import { SocketService } from './services/socket.service';
@@ -22,17 +22,11 @@ app.use(
   })
 );
 
-// CORS
+// CORS with automatic Vercel & Render support
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, server-to-server)
-      if (!origin) return callback(null, true);
-      if (
-        config.corsOrigins.includes(origin) ||
-        config.env === 'development' ||
-        origin.includes('localhost')
-      ) {
+      if (isAllowedOrigin(origin)) {
         return callback(null, true);
       }
       return callback(new Error(`CORS blocked for origin: ${origin}`));
@@ -53,6 +47,15 @@ if (config.env === 'development') {
     next();
   });
 }
+
+// Root Health & Ping Endpoints for Render / Cloud Probes
+app.get('/', (_req, res) => {
+  res.status(200).json({ status: 'ok', service: 'HROS Backend API', version: '1.0.0' });
+});
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'healthy', uptime: process.uptime(), timestamp: new Date().toISOString() });
+});
 
 // Mount REST API
 app.use('/api/v1', apiRouter);
@@ -84,8 +87,10 @@ if (process.env.NODE_ENV !== 'test') {
       console.warn('  Please configure DATABASE_URL in backend/.env to connect to your Neon instance.');
     }
 
-    // Verify Live Email Service Connectivity
-    await EmailService.verifyConnection();
+    // Verify Live Email Service Connectivity asynchronously (non-blocking for fast port binding)
+    EmailService.verifyConnection().catch((err: any) => {
+      console.warn('⚠ Email Service verification error:', err.message);
+    });
 
     // Initialize Scheduler
     SchedulerService.init();

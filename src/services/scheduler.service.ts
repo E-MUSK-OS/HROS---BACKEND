@@ -3,6 +3,7 @@ import { prisma } from '../database/prisma';
 import { TaskStatus, NotificationType, AnnouncementStatus, InvitationStatus } from '@prisma/client';
 import { SocketService } from './socket.service';
 import { NotificationService } from './notification.service';
+import { config } from '../config';
 
 export class SchedulerService {
   static init(): void {
@@ -24,6 +25,23 @@ export class SchedulerService {
       await this.checkUpcomingDeadlines();
       await this.cleanExpiredInvitations();
     });
+
+    // Auto Keep-Alive for cloud deployments (prevents Render free tier cold-start spin-down)
+    const targetUrl = process.env.RENDER_EXTERNAL_URL || config.backendUrl;
+    if (targetUrl && (targetUrl.startsWith('https://') || targetUrl.includes('onrender.com'))) {
+      console.log(`[SchedulerService] Keep-alive ping configured for: ${targetUrl}`);
+      // Ping every 10 minutes to keep container warm and responsive
+      cron.schedule('*/10 * * * *', async () => {
+        try {
+          const res = await fetch(`${targetUrl}/health`);
+          if (res.ok) {
+            console.log(`[SchedulerService] Keep-alive ping successful at ${new Date().toISOString()}`);
+          }
+        } catch {
+          // Ignore network errors on self-ping
+        }
+      });
+    }
 
     console.log('[SchedulerService] Background jobs scheduled.');
   }

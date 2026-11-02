@@ -3,7 +3,7 @@ import { Server, Socket } from 'socket.io';
 import { AuthService, TokenPayload } from './auth.service';
 import { prisma } from '../database/prisma';
 import { NotificationType } from '@prisma/client';
-import { config } from '../config';
+import { config, isAllowedOrigin } from '../config';
 
 interface AuthenticatedSocket extends Socket {
   user?: TokenPayload;
@@ -17,19 +17,16 @@ export class SocketService {
     this.io = new Server(server, {
       cors: {
         origin: (origin, callback) => {
-          if (!origin) return callback(null, true);
-          if (
-            config.corsOrigins.includes(origin) ||
-            config.env === 'development' ||
-            origin.includes('localhost') ||
-            origin.includes('127.0.0.1')
-          ) {
+          if (isAllowedOrigin(origin)) {
             return callback(null, true);
           }
           return callback(new Error(`CORS blocked for origin: ${origin}`));
         },
         credentials: true,
       },
+      pingTimeout: 30000,
+      pingInterval: 25000,
+      transports: ['websocket', 'polling'],
     });
 
     // Authentication middleware

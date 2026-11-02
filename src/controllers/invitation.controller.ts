@@ -60,6 +60,23 @@ export class InvitationController {
         return;
       }
 
+      // Ensure company admin has configured their permanent Team User Code before inviting first member
+      const adminId = req.user?.userId || '';
+      const adminUser = await prisma.user.findUnique({
+        where: { id: adminId },
+        select: { userCodePrefix: true, userCode: true, role: true, isSuperAdmin: true },
+      });
+
+      if (adminUser?.role === Role.ADMIN && !adminUser.isSuperAdmin && (!adminUser.userCode || !adminUser.userCodePrefix)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Please configure your permanent Team User Code prefix before inviting your first team member.',
+          },
+        });
+        return;
+      }
+
       // Generate cryptographically secure token & hash
       const rawToken = AuthService.generateSecureRandomToken();
       const tokenHash = AuthService.hashToken(rawToken);

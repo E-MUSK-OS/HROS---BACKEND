@@ -49,3 +49,33 @@ export const config = {
     process.env.VAPID_PRIVATE_KEY || 'NvToEzXlhYcssBDEhPpX7KfVXBHHZB-oHJKMgIP6A7w',
   vapidSubject: process.env.VAPID_SUBJECT || 'mailto:0107hros@gmail.com',
 };
+
+/**
+ * Validates whether an incoming HTTP or WebSocket origin is permitted.
+ * Automatically supports localhost, any *.vercel.app domain, *.onrender.com domain,
+ * and explicitly configured FRONTEND_URL or CORS_ORIGINS.
+ */
+export const isAllowedOrigin = (origin: string | undefined): boolean => {
+  if (!origin) return true; // server-to-server, curl, mobile, health checks
+  if (config.env === 'development') return true;
+  if (origin.includes('localhost') || origin.includes('127.0.0.1')) return true;
+  if (config.corsOrigins.includes(origin) || config.corsOrigins.includes('*')) return true;
+  if (config.frontendUrl && (origin === config.frontendUrl || origin === config.frontendUrl.replace(/\/$/, ''))) return true;
+
+  try {
+    const url = new URL(origin);
+    // Allow any Vercel production or preview deployment
+    if (url.hostname.endsWith('.vercel.app') || url.hostname === 'vercel.app') {
+      return true;
+    }
+    // Allow any Render web service domain
+    if (url.hostname.endsWith('.onrender.com')) {
+      return true;
+    }
+  } catch {
+    // ignore parse errors
+  }
+
+  return false;
+};
+
