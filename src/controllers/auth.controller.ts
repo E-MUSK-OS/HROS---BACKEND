@@ -188,7 +188,7 @@ export class AuthController {
           isApproved: false,
           isSuperAdmin: false,
           userCode: null,
-          userCodePrefix: UserCodeService.cleanPrefix(fullName.trim().split(/\s+/)[0] || 'COMPANY'),
+          userCodePrefix: null,
           approvalToken: rawToken,
           phone: phone?.trim() || null,
           department: department?.trim() || 'General Operations',

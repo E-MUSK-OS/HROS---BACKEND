@@ -217,26 +217,61 @@ export class UserController {
       if (cleanedPrefix !== undefined) {
         const existingUser = await prisma.user.findUnique({
           where: { id: userId },
-          select: { userCodePrefix: true, isSuperAdmin: true },
+          select: { userCodePrefix: true, userCode: true, role: true, isSuperAdmin: true },
         });
 
+        // If admin already has an assigned, locked userCode (e.g. PREFIX-001)
         if (
-          existingUser?.userCodePrefix &&
-          existingUser.userCodePrefix.trim() !== '' &&
+          existingUser?.userCode &&
+          existingUser.userCode.trim() !== '' &&
           cleanedPrefix !== existingUser.userCodePrefix
         ) {
           res.status(400).json({
             success: false,
             error: {
-              message: `Team User Code prefix is permanently locked as "${existingUser.userCodePrefix}" and cannot be changed.`,
+              message: `Team User Code prefix is permanently locked as "${existingUser.userCodePrefix}" (Code: ${existingUser.userCode}) and cannot be changed.`,
             },
           });
           return;
         }
 
-        // For Sub Admin: assign {PREFIX}-001 for admin only
-        if (cleanedPrefix && req.user!.role === Role.ADMIN && !req.user!.isSuperAdmin) {
-          newAdminUserCode = `${cleanedPrefix}-001`;
+        // Validate prefix format: must be at least 2 alphanumeric characters
+        if (cleanedPrefix) {
+          if (cleanedPrefix.length < 2 || cleanedPrefix.length > 10) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: 'Team User Code prefix must be between 2 and 10 characters (letters and numbers only).',
+              },
+            });
+            return;
+          }
+
+          // Check if another company admin is already using this prefix
+          const duplicate = await prisma.user.findFirst({
+            where: {
+              id: { not: userId },
+              OR: [
+                { userCodePrefix: cleanedPrefix },
+                { userCode: `${cleanedPrefix}-001` },
+              ],
+            },
+          });
+
+          if (duplicate) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: `The prefix "${cleanedPrefix}" is already in use by another workspace. Please choose a different prefix.`,
+              },
+            });
+            return;
+          }
+
+          // For Company Admin: assign {PREFIX}-001 exclusively to admin
+          if (req.user!.role === Role.ADMIN && !req.user!.isSuperAdmin) {
+            newAdminUserCode = `${cleanedPrefix}-001`;
+          }
         }
       }
 
