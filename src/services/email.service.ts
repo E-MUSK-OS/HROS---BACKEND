@@ -118,6 +118,18 @@ export class EmailService {
         }
       } catch (resendErr: any) {
         console.error('[Resend Dispatch Error]:', resendErr.message);
+
+        const transporter = this.getTransporter();
+        if (!transporter) {
+          await prisma.emailDelivery.update({
+            where: { id: delivery.id },
+            data: {
+              status: EmailStatus.FAILED,
+              errorMessage: `Resend API Error: ${resendErr.message}`,
+            },
+          });
+          return { accepted: false, error: resendErr.message };
+        }
         // Fall back to SMTP below
       }
     }
