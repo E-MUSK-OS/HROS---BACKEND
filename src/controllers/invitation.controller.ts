@@ -149,6 +149,7 @@ export class InvitationController {
             status: invitation.status,
             expiresAt: invitation.expiresAt,
             createdAt: invitation.createdAt,
+            inviteUrl: `${config.frontendUrl}/join-workspace?token=${rawToken}`,
           },
           emailDelivery: {
             accepted: emailResult.accepted,
@@ -313,6 +314,7 @@ export class InvitationController {
             email: updated.email,
             status: updated.status,
             expiresAt: updated.expiresAt,
+            inviteUrl: `${config.frontendUrl}/join-workspace?token=${rawToken}`,
           },
           emailDelivery: {
             accepted: emailResult.accepted,
