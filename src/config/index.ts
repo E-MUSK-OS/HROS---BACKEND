@@ -19,17 +19,17 @@ export const config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   cookieSecret: process.env.COOKIE_SECRET || 'hros-cookie-secret-key-32chars',
 
-  // Email
-  emailProvider: process.env.EMAIL_PROVIDER || 'smtp', // 'smtp' | 'resend' | 'log'
-  emailFrom: process.env.EMAIL_FROM || 'HROS Workspace <notifications@hros.workspace>',
-  resendApiKey: process.env.RESEND_API_KEY || '',
-  resendFrom: process.env.RESEND_FROM || 'HROS Workspace <onboarding@resend.dev>',
+  // Email (Auto-configured for Gmail SMTP when user credentials are provided)
+  emailProvider: process.env.EMAIL_PROVIDER || (process.env.SMTP_USER ? 'smtp' : 'log'),
+  emailFrom:
+    process.env.EMAIL_FROM ||
+    (process.env.SMTP_USER ? `HROS Workspace <${process.env.SMTP_USER}>` : 'HROS Workspace <0107hros@gmail.com>'),
   smtp: {
-    host: process.env.SMTP_HOST || 'localhost',
-    port: parseInt(process.env.SMTP_PORT || '587', 10),
+    host: process.env.SMTP_HOST || 'smtp.gmail.com',
+    port: parseInt(process.env.SMTP_PORT || '465', 10),
     user: process.env.SMTP_USER || '',
     password: process.env.SMTP_PASSWORD || '',
-    secure: process.env.SMTP_SECURE === 'true',
+    secure: process.env.SMTP_SECURE !== 'false',
   },
 
   // Cloudinary Storage
