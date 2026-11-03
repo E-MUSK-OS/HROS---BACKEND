@@ -258,21 +258,6 @@ export class MasterAdminController {
         orderBy: { createdAt: 'desc' },
       });
 
-      // Fetch audit activities involving this admin or workforce
-      const activities = await prisma.auditLog.findMany({
-        where: {
-          OR: [
-            { actorId: { in: companyUserIds } },
-            { entityId: { in: companyUserIds } },
-          ],
-        },
-        take: 20,
-        orderBy: { createdAt: 'desc' },
-        include: {
-          actor: { select: { id: true, fullName: true, email: true, role: true } },
-        },
-      });
-
       const now = new Date();
       const stats = {
         totalUsers: managedUsers.length,
@@ -327,7 +312,6 @@ export class MasterAdminController {
             createdByName: t.creator?.fullName || 'Admin',
             createdAt: t.createdAt,
           })),
-          activities,
         },
       });
     } catch (error) {

@@ -3,6 +3,7 @@ import http from 'http';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
+import compression from 'compression';
 import { config, isAllowedOrigin } from './config';
 import apiRouter from './routes';
 import { errorHandler } from './middlewares/error.middleware';
@@ -34,6 +35,9 @@ app.use(
     credentials: true,
   })
 );
+
+// Response compression for high-throughput fast data loading
+app.use(compression());
 
 // Body parsers & cookies
 app.use(express.json({ limit: '10mb' }));

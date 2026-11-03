@@ -625,11 +625,15 @@ export class UserController {
           });
         } else {
           // Employee: only teammate employees under the same admin, and their admin
-          const currentUserRecord = await prisma.user.findUnique({
-            where: { id: user.userId },
-            select: { adminId: true },
-          });
-          const adminId = currentUserRecord?.adminId;
+          let adminId = user.adminId;
+          if (adminId === undefined) {
+            const currentUserRecord = await prisma.user.findUnique({
+              where: { id: user.userId },
+              select: { adminId: true },
+            });
+            adminId = currentUserRecord?.adminId;
+          }
+
           if (adminId) {
             andConditions.push({
               OR: [

@@ -75,6 +75,49 @@ export class EmailService {
       },
     });
 
+    // 1. In production on Render, use Vercel HTTPS Email Relay (Port 443 -> Vercel -> Port 465 Gmail SMTP)
+    // This completely bypasses Render Free Tier's port 465/587 outbound firewall block!
+    if (config.env === 'production' || process.env.RENDER || config.frontendUrl.includes('vercel.app')) {
+      try {
+        const relayUrl = `${config.frontendUrl}/api/send-email`;
+        const relaySecret =
+          process.env.INTERNAL_EMAIL_SECRET ||
+          config.jwtSecret ||
+          'hros-secure-internal-relay-secret-2026';
+
+        const response = await fetch(relayUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            secret: relaySecret,
+            to,
+            subject,
+            html,
+            text,
+          }),
+        });
+
+        const data: any = await response.json().catch(() => ({}));
+
+        if (response.ok && data?.success) {
+          await prisma.emailDelivery.update({
+            where: { id: delivery.id },
+            data: {
+              status: EmailStatus.ACCEPTED,
+              providerMessageId: data.messageId,
+            },
+          });
+
+          console.log(`[Live Email Dispatched via Vercel Gmail Relay]: Sent to ${to} (MessageId: ${data.messageId})`);
+          return { accepted: true, messageId: data.messageId };
+        } else {
+          console.warn('[Vercel Relay Notice]: Relay error:', data?.error || response.statusText);
+        }
+      } catch (relayErr: any) {
+        console.warn('[Vercel Relay Notice]: Relay unreachable, falling back to direct SMTP...', relayErr.message);
+      }
+    }
+
     const transporter = this.getTransporter();
 
     if (!transporter) {

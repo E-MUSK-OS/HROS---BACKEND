@@ -10,6 +10,31 @@ declare global {
   }
 }
 
+// In-memory cache for user authentication to prevent redundant DB roundtrips on rapid API calls
+interface CachedUserSession {
+  user: {
+    id: string;
+    email: string;
+    fullName: string;
+    role: any;
+    status: string;
+    isSuperAdmin: boolean;
+    adminId?: string | null;
+  };
+  cachedAt: number;
+}
+
+const userSessionCache = new Map<string, CachedUserSession>();
+const CACHE_TTL_MS = 30 * 1000; // 30 seconds
+
+export function invalidateUserAuthCache(userId?: string): void {
+  if (userId) {
+    userSessionCache.delete(userId);
+  } else {
+    userSessionCache.clear();
+  }
+}
+
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     let token: string | undefined;
@@ -39,18 +64,40 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    // Verify user is active in database
-    const user = await prisma.user.findUnique({
-      where: { id: payload.userId },
-      select: { id: true, email: true, fullName: true, role: true, status: true, isSuperAdmin: true, adminId: true },
-    });
+    // Check fast in-memory cache first
+    const cached = userSessionCache.get(payload.userId);
+    let user = cached && (Date.now() - cached.cachedAt < CACHE_TTL_MS) ? cached.user : null;
 
-    if (!user || user.status !== 'ACTIVE') {
-      res.status(403).json({
-        success: false,
-        error: { message: 'Account is deactivated or not found.' },
+    if (!user) {
+      // Query active user from database
+      const dbUser = await prisma.user.findUnique({
+        where: { id: payload.userId },
+        select: { id: true, email: true, fullName: true, role: true, status: true, isSuperAdmin: true, adminId: true },
       });
-      return;
+
+      if (!dbUser || dbUser.status !== 'ACTIVE') {
+        userSessionCache.delete(payload.userId);
+        res.status(403).json({
+          success: false,
+          error: { message: 'Account is deactivated or not found.' },
+        });
+        return;
+      }
+
+      user = {
+        id: dbUser.id,
+        email: dbUser.email,
+        fullName: dbUser.fullName,
+        role: dbUser.role,
+        status: dbUser.status,
+        isSuperAdmin: !!dbUser.isSuperAdmin,
+        adminId: dbUser.adminId,
+      };
+
+      userSessionCache.set(payload.userId, {
+        user,
+        cachedAt: Date.now(),
+      });
     }
 
     req.user = {

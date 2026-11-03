@@ -9,20 +9,36 @@ import { UserCodeService } from '../services/userCode.service';
 import { config } from '../config';
 import { Role, AccountStatus, NotificationType } from '@prisma/client';
 
+// In-memory caches to minimize Neon DB round-trips
+let cachedSetupStatus: { adminExists: boolean; workspaceName: string } | null = null;
+let cachedSettings: any = null;
+let lastSettingsFetch = 0;
+
 export class AuthController {
   // Check if initial admin setup is required
   static async checkSetupStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      if (cachedSetupStatus && cachedSetupStatus.adminExists) {
+        res.json({
+          success: true,
+          data: cachedSetupStatus,
+        });
+        return;
+      }
+
       const adminCount = await prisma.user.count({
         where: { role: Role.ADMIN },
       });
 
+      const exists = adminCount > 0;
+      cachedSetupStatus = {
+        adminExists: exists,
+        workspaceName: 'HROS',
+      };
+
       res.json({
         success: true,
-        data: {
-          adminExists: adminCount > 0,
-          workspaceName: 'HROS',
-        },
+        data: cachedSetupStatus,
       });
     } catch (error) {
       next(error);
@@ -86,6 +102,8 @@ export class AuthController {
         },
         update: {},
       });
+
+      cachedSetupStatus = { adminExists: true, workspaceName: 'HROS' };
 
       const token = AuthService.generateToken({
         userId: admin.id,
@@ -490,9 +508,14 @@ export class AuthController {
         return;
       }
 
-      const settings = await prisma.workspaceSettings.findFirst({
-        where: { id: 'default' },
-      });
+      let settings = cachedSettings;
+      if (!settings || Date.now() - lastSettingsFetch > 300000) {
+        settings = await prisma.workspaceSettings.findFirst({
+          where: { id: 'default' },
+        });
+        cachedSettings = settings;
+        lastSettingsFetch = Date.now();
+      }
 
       const token = AuthService.generateToken({
         userId: user.id,

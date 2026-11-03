@@ -56,33 +56,22 @@ export class AnalyticsController {
             ],
           };
 
-      const auditWhere: any = isSuper
-        ? {}
-        : {
-            OR: [
-              { actorId: adminId },
-              { actor: { adminId } },
-            ],
-          };
-
       const [
         totalActiveUsers,
         pendingInvitations,
         activeProjects,
         totalTasks,
-        completedTasks,
-        inReviewTasks,
         overdueTasks,
         tasksDueToday,
         pendingReports,
-        recentActivity,
+        statusDistributionRaw,
+        priorityDistributionRaw,
+        topMembers,
       ] = await Promise.all([
         prisma.user.count({ where: userWhere }),
         prisma.invitation.count({ where: invitationWhere }),
         prisma.project.count({ where: projectWhere }),
         prisma.task.count({ where: taskWhere() }),
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.COMPLETED }) }),
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.IN_REVIEW }) }),
         prisma.task.count({
           where: taskWhere({
             dueDate: { lt: now },
@@ -96,53 +85,60 @@ export class AnalyticsController {
           }),
         }),
         prisma.report.count({ where: reportWhere }),
-        prisma.auditLog.findMany({
-          where: auditWhere,
-          take: 10,
-          orderBy: { createdAt: 'desc' },
-          include: {
-            actor: { select: { fullName: true, avatarUrl: true, email: true } },
+        prisma.task.groupBy({
+          by: ['status'],
+          _count: { status: true },
+          where: taskWhere(),
+        }),
+        prisma.task.groupBy({
+          by: ['priority'],
+          _count: { priority: true },
+          where: taskWhere(),
+        }),
+        prisma.user.findMany({
+          where: isSuper
+            ? { status: AccountStatus.ACTIVE, role: Role.USER }
+            : { status: AccountStatus.ACTIVE, role: Role.USER, adminId },
+          select: {
+            id: true,
+            fullName: true,
+            jobTitle: true,
+            avatarUrl: true,
+            _count: {
+              select: {
+                assignedTasks: true,
+              },
+            },
           },
+          orderBy: {
+            assignedTasks: { _count: 'desc' },
+          },
+          take: 6,
         }),
       ]);
 
-      // Calculate task status distribution
-      const [todoCount, inProgressCount, blockedCount, cancelledCount] = await Promise.all([
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.TODO }) }),
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.IN_PROGRESS }) }),
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.BLOCKED }) }),
-        prisma.task.count({ where: taskWhere({ status: TaskStatus.CANCELLED }) }),
-      ]);
-
-      // Calculate task priority distribution
-      const [lowPriority, medPriority, highPriority, urgentPriority] = await Promise.all([
-        prisma.task.count({ where: taskWhere({ priority: TaskPriority.LOW }) }),
-        prisma.task.count({ where: taskWhere({ priority: TaskPriority.MEDIUM }) }),
-        prisma.task.count({ where: taskWhere({ priority: TaskPriority.HIGH }) }),
-        prisma.task.count({ where: taskWhere({ priority: TaskPriority.URGENT }) }),
-      ]);
-
-      // Workload by employee (top active members of this company with assigned tasks)
-      const topMembers = await prisma.user.findMany({
-        where: isSuper
-          ? { status: AccountStatus.ACTIVE, role: Role.USER }
-          : { status: AccountStatus.ACTIVE, role: Role.USER, adminId },
-        select: {
-          id: true,
-          fullName: true,
-          jobTitle: true,
-          avatarUrl: true,
-          _count: {
-            select: {
-              assignedTasks: true,
-            },
-          },
-        },
-        orderBy: {
-          assignedTasks: { _count: 'desc' },
-        },
-        take: 6,
+      // Map grouped task distributions
+      const statusMap: Record<string, number> = {};
+      statusDistributionRaw.forEach((item) => {
+        statusMap[item.status] = item._count.status;
       });
+
+      const priorityMap: Record<string, number> = {};
+      priorityDistributionRaw.forEach((item) => {
+        priorityMap[item.priority] = item._count.priority;
+      });
+
+      const completedTasks = statusMap[TaskStatus.COMPLETED] || 0;
+      const inReviewTasks = statusMap[TaskStatus.IN_REVIEW] || 0;
+      const todoCount = statusMap[TaskStatus.TODO] || 0;
+      const inProgressCount = statusMap[TaskStatus.IN_PROGRESS] || 0;
+      const blockedCount = statusMap[TaskStatus.BLOCKED] || 0;
+      const cancelledCount = statusMap[TaskStatus.CANCELLED] || 0;
+
+      const lowPriority = priorityMap[TaskPriority.LOW] || 0;
+      const medPriority = priorityMap[TaskPriority.MEDIUM] || 0;
+      const highPriority = priorityMap[TaskPriority.HIGH] || 0;
+      const urgentPriority = priorityMap[TaskPriority.URGENT] || 0;
 
       res.json({
         success: true,
@@ -180,7 +176,6 @@ export class AnalyticsController {
             avatar: m.avatarUrl,
             taskCount: m._count.assignedTasks,
           })),
-          recentActivity,
         },
       });
     } catch (error) {
