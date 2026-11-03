@@ -1,0 +1,30 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const user_controller_1 = require("../controllers/user.controller");
+const auth_middleware_1 = require("../middlewares/auth.middleware");
+const role_middleware_1 = require("../middlewares/role.middleware");
+const validation_middleware_1 = require("../middlewares/validation.middleware");
+const zod_1 = require("zod");
+const router = (0, express_1.Router)();
+const updateProfileSchema = zod_1.z.object({
+    fullName: zod_1.z.string().min(2).optional(),
+    phone: zod_1.z.string().optional().nullable(),
+    department: zod_1.z.string().optional().nullable(),
+    jobTitle: zod_1.z.string().optional().nullable(),
+    timezone: zod_1.z.string().optional(),
+    avatarUrl: zod_1.z.string().optional().nullable(),
+    notificationPreferences: zod_1.z.any().optional(),
+    userCodePrefix: zod_1.z.string().optional().nullable(),
+});
+const updateStatusSchema = zod_1.z.object({
+    status: zod_1.z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED']),
+});
+router.use(auth_middleware_1.requireAuth);
+router.get('/', role_middleware_1.requireAdmin, user_controller_1.UserController.listMembers);
+router.get('/select', user_controller_1.UserController.listActiveMembersForSelect);
+router.put('/profile', (0, validation_middleware_1.validateRequest)({ body: updateProfileSchema }), user_controller_1.UserController.updateOwnProfile);
+router.get('/:id', user_controller_1.UserController.getMember);
+router.patch('/:id/status', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: updateStatusSchema }), user_controller_1.UserController.updateMemberStatus);
+router.delete('/:id', role_middleware_1.requireAdmin, user_controller_1.UserController.deleteMember);
+exports.default = router;

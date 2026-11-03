@@ -1,0 +1,13 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const calendar_controller_1 = require("../controllers/calendar.controller");
+const auth_middleware_1 = require("../middlewares/auth.middleware");
+const router = (0, express_1.Router)();
+router.use(auth_middleware_1.requireAuth);
+router.get('/', calendar_controller_1.CalendarController.listEvents);
+router.post('/', calendar_controller_1.CalendarController.createEvent);
+router.put('/:id', calendar_controller_1.CalendarController.updateEvent);
+router.patch('/:id/toggle-complete', calendar_controller_1.CalendarController.toggleComplete);
+router.delete('/:id', calendar_controller_1.CalendarController.deleteEvent);
+exports.default = router;
