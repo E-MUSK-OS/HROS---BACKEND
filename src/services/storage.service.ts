@@ -5,11 +5,19 @@ import { Readable } from 'stream';
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import { config } from '../config';
 
-const UPLOAD_DIR = path.resolve(__dirname, '../../uploads');
+// In serverless environments (Vercel / AWS Lambda), the filesystem is read-only except /tmp
+const UPLOAD_DIR =
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    ? path.join('/tmp', 'uploads')
+    : path.resolve(__dirname, '../../uploads');
 
-// Ensure local upload directory exists for fallback if needed
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Ensure local upload directory exists for fallback if needed (wrapped in try-catch for serverless safety)
+try {
+  if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  }
+} catch (err: any) {
+  console.warn('[StorageService] Read-only filesystem detected, skipping local upload dir creation:', err.message);
 }
 
 // Configure Cloudinary SDK

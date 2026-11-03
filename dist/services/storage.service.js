@@ -10,10 +10,18 @@ const crypto_1 = __importDefault(require("crypto"));
 const stream_1 = require("stream");
 const cloudinary_1 = require("cloudinary");
 const config_1 = require("../config");
-const UPLOAD_DIR = path_1.default.resolve(__dirname, '../../uploads');
-// Ensure local upload directory exists for fallback if needed
-if (!fs_1.default.existsSync(UPLOAD_DIR)) {
-    fs_1.default.mkdirSync(UPLOAD_DIR, { recursive: true });
+// In serverless environments (Vercel / AWS Lambda), the filesystem is read-only except /tmp
+const UPLOAD_DIR = process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    ? path_1.default.join('/tmp', 'uploads')
+    : path_1.default.resolve(__dirname, '../../uploads');
+// Ensure local upload directory exists for fallback if needed (wrapped in try-catch for serverless safety)
+try {
+    if (!fs_1.default.existsSync(UPLOAD_DIR)) {
+        fs_1.default.mkdirSync(UPLOAD_DIR, { recursive: true });
+    }
+}
+catch (err) {
+    console.warn('[StorageService] Read-only filesystem detected, skipping local upload dir creation:', err.message);
 }
 // Configure Cloudinary SDK
 if (config_1.config.cloudinary.url) {
