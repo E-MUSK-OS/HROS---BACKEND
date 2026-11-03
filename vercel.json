@@ -5,14 +5,5 @@
       "source": "/(.*)",
       "destination": "/api/index"
     }
-  ],
-  "functions": {
-    "api/index.js": {
-      "includeFiles": [
-        "dist/**",
-        "prisma/**",
-        "node_modules/.prisma/client/**"
-      ]
-    }
-  }
+  ]
 }
