@@ -70,8 +70,8 @@ app.use(errorHandler);
 // Initialize Real-time WebSockets
 SocketService.init(server);
 
-// Start server if not in test mode
-if (process.env.NODE_ENV !== 'test') {
+// Start server if not in test mode and not in Vercel serverless environment
+if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   const PORT = config.port;
 
   server.listen(PORT, async () => {

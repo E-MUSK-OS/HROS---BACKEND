@@ -1,7 +1,8 @@
 import dotenv from 'dotenv';
 import path from 'path';
 
-// Load .env from backend folder
+// Load .env from backend folder or environment
+dotenv.config();
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 export const config = {
