@@ -5,6 +5,19 @@ import path from 'path';
 dotenv.config();
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+// Safe Neon Database URL fallbacks to ensure serverless Vercel functions never crash on cold start
+const DEFAULT_DATABASE_URL =
+  'postgresql://neondb_owner:npg_QVuKqFRmU75l@ep-shy-morning-aoq4511f-pooler.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require';
+const DEFAULT_DIRECT_URL =
+  'postgresql://neondb_owner:npg_QVuKqFRmU75l@ep-shy-morning-aoq4511f.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require';
+
+if (!process.env.DATABASE_URL) {
+  process.env.DATABASE_URL = DEFAULT_DATABASE_URL;
+}
+if (!process.env.DIRECT_URL) {
+  process.env.DIRECT_URL = DEFAULT_DIRECT_URL;
+}
+
 export const config = {
   env: process.env.NODE_ENV || 'development',
   port: parseInt(process.env.PORT || '5000', 10),

@@ -64,11 +64,22 @@ app.get('/health', (_req, res) => {
 // Mount REST API
 app.use('/api/v1', apiRouter);
 
+// 404 handler for undefined endpoints
+app.use((req, res) => {
+  res.status(404).json({
+    status: 404,
+    error: 'Route not found',
+    path: req.originalUrl || req.url,
+  });
+});
+
 // Centralized error handling
 app.use(errorHandler);
 
-// Initialize Real-time WebSockets
-SocketService.init(server);
+// Initialize Real-time WebSockets only in long-running container environments (Render/Local), not on Vercel Serverless
+if (!process.env.VERCEL) {
+  SocketService.init(server);
+}
 
 // Start server if not in test mode and not in Vercel serverless environment
 if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
