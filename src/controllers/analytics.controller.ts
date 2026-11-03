@@ -160,8 +160,6 @@ export class AnalyticsController {
             IN_PROGRESS: inProgressCount,
             IN_REVIEW: inReviewTasks,
             COMPLETED: completedTasks,
-            BLOCKED: blockedCount,
-            CANCELLED: cancelledCount,
           },
           priorityDistribution: {
             LOW: lowPriority,

@@ -24,7 +24,7 @@ const updateTaskSchema = z.object({
   projectId: z.string().optional().nullable(),
   assigneeId: z.string().optional().nullable(),
   priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
-  status: z.enum(['TODO', 'IN_PROGRESS', 'BLOCKED', 'IN_REVIEW', 'COMPLETED', 'CANCELLED']).optional(),
+  status: z.enum(['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'COMPLETED']).optional(),
   dueDate: z.string().optional().nullable(),
   startDate: z.string().optional().nullable(),
   progress: z.number().min(0).max(100).optional(),
