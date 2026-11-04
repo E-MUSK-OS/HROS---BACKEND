@@ -162,6 +162,7 @@ export class NotificationService {
           id: true,
           email: true,
           fullName: true,
+          isSuperAdmin: true,
           notificationPreferences: true,
         },
       });
@@ -169,6 +170,28 @@ export class NotificationService {
       if (!user) {
         console.warn(`[NotificationService] Target user ${params.userId} not found.`);
         return null;
+      }
+
+      // Master Admin guard: SuperAdmin should NEVER receive operational reports, tasks, announcements, or leaves
+      if (user.isSuperAdmin) {
+        const barredTypes: NotificationType[] = [
+          NotificationType.REPORT_SUBMITTED,
+          NotificationType.REPORT_APPROVED,
+          NotificationType.REPORT_REJECTED,
+          NotificationType.REPORT_CHANGES_REQUESTED,
+          NotificationType.TASK_ASSIGNED,
+          NotificationType.TASK_REASSIGNED,
+          NotificationType.TASK_STATUS_CHANGED,
+          NotificationType.DEADLINE_UPCOMING,
+          NotificationType.TASK_OVERDUE,
+          NotificationType.LEAVE_REQUEST,
+          NotificationType.LEAVE_APPROVED,
+          NotificationType.LEAVE_REJECTED,
+          NotificationType.ANNOUNCEMENT,
+        ];
+        if (barredTypes.includes(params.type)) {
+          return null;
+        }
       }
 
       const prefs = user.notificationPreferences as any;
@@ -194,7 +217,31 @@ export class NotificationService {
 
       // 2. Fetch updated unread count
       const unreadCount = await prisma.notification.count({
-        where: { userId: params.userId, isRead: false },
+        where: {
+          userId: params.userId,
+          isRead: false,
+          ...(user.isSuperAdmin
+            ? {
+                type: {
+                  notIn: [
+                    NotificationType.ANNOUNCEMENT,
+                    NotificationType.LEAVE_REQUEST,
+                    NotificationType.LEAVE_APPROVED,
+                    NotificationType.LEAVE_REJECTED,
+                    NotificationType.REPORT_SUBMITTED,
+                    NotificationType.REPORT_APPROVED,
+                    NotificationType.REPORT_REJECTED,
+                    NotificationType.REPORT_CHANGES_REQUESTED,
+                    NotificationType.TASK_ASSIGNED,
+                    NotificationType.TASK_REASSIGNED,
+                    NotificationType.TASK_STATUS_CHANGED,
+                    NotificationType.DEADLINE_UPCOMING,
+                    NotificationType.TASK_OVERDUE,
+                  ],
+                },
+              }
+            : {}),
+        },
       });
 
       // 3. Emit real-time WebSocket events to user's private channel
