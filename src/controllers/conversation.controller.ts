@@ -389,6 +389,33 @@ export class ConversationController {
         return;
       }
 
+      // Prevent accidental rapid duplicate replies within 2 seconds
+      if (cleanContent && !attachmentUrl) {
+        const recentDuplicate = await prisma.message.findFirst({
+          where: {
+            conversationId: id,
+            senderId: userId,
+            content: cleanContent,
+            createdAt: {
+              gte: new Date(Date.now() - 2000),
+            },
+          },
+          include: {
+            sender: {
+              select: { id: true, fullName: true, avatarUrl: true, role: true },
+            },
+          },
+        });
+
+        if (recentDuplicate) {
+          res.status(200).json({
+            success: true,
+            data: { message: recentDuplicate, duplicate: true },
+          });
+          return;
+        }
+      }
+
       const message = await prisma.message.create({
         data: {
           conversationId: id,
@@ -431,6 +458,7 @@ export class ConversationController {
           messageId: message.id,
           senderId: userId,
           senderName: req.user!.fullName,
+          senderAvatarUrl: message.sender?.avatarUrl || null,
           snippet,
         });
 
@@ -447,6 +475,8 @@ export class ConversationController {
             conversationId: id,
             messageId: message.id,
             senderId: userId,
+            senderName: req.user!.fullName,
+            senderAvatarUrl: message.sender?.avatarUrl || null,
           },
         }).catch((err) => {
           console.warn('[SendMessage] NotificationService.create error:', err);

@@ -9,7 +9,7 @@ const router = Router();
 
 const updateProfileSchema = z.object({
   fullName: z.string().min(2).optional(),
-  phone: z.string().optional().nullable(),
+  phone: z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(z.literal('')),
   department: z.string().optional().nullable(),
   jobTitle: z.string().optional().nullable(),
   timezone: z.string().optional(),

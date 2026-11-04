@@ -259,10 +259,19 @@ export class NotificationService {
           body: params.message,
           url: params.link || '/notifications',
           priority: params.priority,
-          tag: `hros-${params.type.toLowerCase()}`,
+          tag: params.type === NotificationType.CHAT_MESSAGE && params.metadata?.conversationId
+            ? `chat-${params.metadata.conversationId}`
+            : `hros-${params.type.toLowerCase()}`,
           data: {
             notificationId: notification.id,
             type: params.type,
+            conversationId: params.metadata?.conversationId,
+            messageId: params.metadata?.messageId,
+            senderName: params.metadata?.senderName,
+            senderAvatarUrl: params.metadata?.senderAvatarUrl,
+            apiBaseUrl: `${config.backendUrl.replace(/\/+$/, '')}/api/v1`,
+            url: params.link || (params.metadata?.conversationId ? `/chat?c=${params.metadata.conversationId}` : '/notifications'),
+            ...params.metadata,
           },
         }).catch((err) => {
           console.warn('[NotificationService Push Error]:', err.message);

@@ -201,6 +201,24 @@ export class UserController {
       const userId = req.user!.userId;
       const { fullName, phone, department, jobTitle, timezone, avatarUrl, notificationPreferences, userCodePrefix } = req.body;
 
+      // Clean and validate phone if provided
+      let cleanPhone: string | null | undefined = undefined;
+      if (phone !== undefined) {
+        if (!phone || !phone.toString().trim()) {
+          cleanPhone = null;
+        } else {
+          const digits = phone.toString().trim().replace(/\D/g, '');
+          if (digits.length !== 10) {
+            res.status(400).json({
+              success: false,
+              error: { message: 'Phone number must be exactly 10 digits.' },
+            });
+            return;
+          }
+          cleanPhone = digits;
+        }
+      }
+
       // Clean prefix if provided by an admin
       let cleanedPrefix: string | null | undefined = undefined;
       let newAdminUserCode: string | undefined = undefined;
@@ -280,7 +298,7 @@ export class UserController {
         where: { id: userId },
         data: {
           ...(fullName && { fullName: fullName.trim() }),
-          phone: phone !== undefined ? phone : undefined,
+          phone: cleanPhone !== undefined ? cleanPhone : undefined,
           department: department !== undefined ? department : undefined,
           jobTitle: jobTitle !== undefined ? jobTitle : undefined,
           timezone: timezone !== undefined ? timezone : undefined,

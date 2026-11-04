@@ -196,6 +196,19 @@ export class AuthController {
       const requestedRole = role === 'ADMIN' ? Role.ADMIN : Role.USER;
       const rawToken = AuthService.generateSecureRandomToken();
 
+      let cleanPhone: string | null = null;
+      if (phone && phone.toString().trim()) {
+        const digits = phone.toString().trim().replace(/\D/g, '');
+        if (digits.length !== 10) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'Phone number must be exactly 10 digits.' },
+          });
+          return;
+        }
+        cleanPhone = digits;
+      }
+
       const user = await prisma.user.create({
         data: {
           fullName: fullName.trim(),
@@ -208,7 +221,7 @@ export class AuthController {
           userCode: null,
           userCodePrefix: null,
           approvalToken: rawToken,
-          phone: phone?.trim() || null,
+          phone: cleanPhone,
           department: department?.trim() || 'General Operations',
           jobTitle: jobTitle?.trim() || (requestedRole === Role.ADMIN ? 'Administrator' : 'Team Member'),
         },

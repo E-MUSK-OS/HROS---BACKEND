@@ -557,6 +557,19 @@ export class InvitationController {
 
       const passwordHash = await AuthService.hashPassword(password);
 
+      let cleanPhone: string | null = null;
+      if (phone && phone.toString().trim()) {
+        const digits = phone.toString().trim().replace(/\D/g, '');
+        if (digits.length !== 10) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'Phone number must be exactly 10 digits.' },
+          });
+          return;
+        }
+        cleanPhone = digits;
+      }
+
       // Determine userCode: prefer invitation.userCode, or generate next sequential code
       const userCodeToAssign = invitation.userCode || (await UserCodeService.getNextUserCode());
 
@@ -570,7 +583,7 @@ export class InvitationController {
             role: Role.USER, // Mandatory USER role
             status: AccountStatus.ACTIVE,
             userCode: userCodeToAssign,
-            phone: phone || null,
+            phone: cleanPhone,
             department: department || invitation.department || null,
             jobTitle: jobTitle || invitation.jobTitle || null,
             timezone: timezone || 'UTC',

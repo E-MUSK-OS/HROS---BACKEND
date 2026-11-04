@@ -209,18 +209,18 @@ export class EmailService {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${subject}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #082D34; margin: 0; padding: 32px 16px; color: #F1F8DD; }
-    .card { max-width: 560px; margin: 0 auto; background-color: #0c3840; border-radius: 14px; border: 1px solid #144e59; padding: 40px 32px; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.4); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #F1F8DD; color: #082D34; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
-    h1 { font-size: 24px; font-weight: 800; color: #F1F8DD; margin: 0 0 16px 0; }
-    p { font-size: 15px; line-height: 1.6; color: #cadab1; margin: 0 0 16px 0; }
-    .btn { display: inline-block; background-color: #F1F8DD; color: #082D34 !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; }
-    .meta-box { background-color: #082D34; border-radius: 10px; border: 1px solid #144e59; padding: 16px; margin: 20px 0; }
-    .meta-item { font-size: 13px; color: #cadab1; margin-bottom: 6px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
+    .meta-box { background-color: #F0F8FF; border-radius: 12px; border: 1px solid #C1E8FF; padding: 18px; margin: 20px 0; }
+    .meta-item { font-size: 13px; color: #1E4D7B; margin-bottom: 6px; }
     .meta-item:last-child { margin-bottom: 0; }
-    .meta-item strong { color: #F1F8DD; }
-    .footer { text-align: center; font-size: 12px; color: #82a88e; margin-top: 32px; }
-    .footer a { color: #F1F8DD; text-decoration: underline; }
+    .meta-item strong { color: #052659; }
+    .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 32px; }
+    .footer a { color: #052659; text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -231,7 +231,7 @@ export class EmailService {
     <p><strong>${params.inviterName}</strong> has invited you to collaborate on the <strong>HROS</strong> team workspace as an active member.</p>
     
     <div class="meta-box">
-      ${params.userCode ? `<div class="meta-item">Assigned User Code: <strong style="font-family: monospace; letter-spacing: 1px; color: #38bdf8;">${params.userCode}</strong></div>` : ''}
+      ${params.userCode ? `<div class="meta-item">Assigned User Code: <strong style="font-family: monospace; letter-spacing: 1px; color: #052659;">${params.userCode}</strong></div>` : ''}
       ${params.department ? `<div class="meta-item">Department: <strong>${params.department}</strong></div>` : ''}
       ${params.jobTitle ? `<div class="meta-item">Role / Title: <strong>${params.jobTitle}</strong></div>` : ''}
       <div class="meta-item">Invitation expires on: <strong>${formattedExpiry}</strong></div>
@@ -241,12 +241,12 @@ export class EmailService {
       <a href="${inviteUrl}" class="btn" target="_blank">Accept Invitation & Join Workspace</a>
     </div>
 
-    <p style="font-size: 13px; color: #cadab1;">
+    <p style="font-size: 13px; color: #5483B3;">
       Or open this link directly in your browser:<br>
-      <a href="${inviteUrl}" style="color: #F1F8DD; word-break: break-all;">${inviteUrl}</a>
+      <a href="${inviteUrl}" style="color: #052659; word-break: break-all;">${inviteUrl}</a>
     </p>
 
-    <p style="font-size: 12px; color: #82a88e; margin-top: 24px;">
+    <p style="font-size: 12px; color: #7DA0CA; margin-top: 24px;">
       If you did not expect an invitation to HROS, you can safely disregard this email.
     </p>
   </div>
@@ -298,22 +298,27 @@ Sent by HROS | Team Workspace & Task Management
   <meta charset="utf-8">
   <title>${subject}</title>
   <style>
-    body { font-family: sans-serif; background-color: #082D34; margin: 0; padding: 32px 16px; color: #F1F8DD; }
-    .card { max-width: 560px; margin: 0 auto; background-color: #0c3840; border-radius: 12px; border: 1px solid #144e59; padding: 40px 32px; }
-    .btn { display: inline-block; background-color: #F1F8DD; color: #082D34 !important; text-decoration: none; font-weight: 700; padding: 14px 28px; border-radius: 8px; margin: 24px 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    h1 { font-size: 22px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
+    .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 24px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1 style="color:#F1F8DD; font-size:22px;">Reset Your HROS Password</h1>
-    <p style="color:#cadab1;">Hi ${params.userName},</p>
-    <p style="color:#cadab1;">We received a request to reset your password for your HROS account. Click the button below to set a new password:</p>
+    <div class="logo-badge">H</div>
+    <h1>Reset Your HROS Password</h1>
+    <p>Hi ${params.userName},</p>
+    <p>We received a request to reset your password for your HROS account. Click the button below to set a new password:</p>
     <div style="text-align: center;">
       <a href="${resetUrl}" class="btn">Reset Password</a>
     </div>
-    <p style="font-size:12px; color:#82a88e;">This link will expire in 1 hour. If you didn't request a password reset, you can safely ignore this message.</p>
+    <p style="font-size:12px; color:#7DA0CA;">This link will expire in 1 hour. If you didn't request a password reset, you can safely ignore this message.</p>
   </div>
-  <p style="text-align:center; font-size:12px; color:#82a88e; margin-top:24px;">Sent by HROS</p>
+  <p class="footer">Sent by HROS Security & Workspace Governance</p>
 </body>
 </html>
     `;
@@ -358,17 +363,17 @@ Sent by HROS
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${subject}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #082D34; margin: 0; padding: 32px 16px; color: #F1F8DD; }
-    .card { max-width: 560px; margin: 0 auto; background-color: #0c3840; border-radius: 16px; border: 1px solid #144e59; padding: 40px 32px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #F1F8DD; color: #082D34; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
-    h1 { font-size: 24px; font-weight: 800; color: #F1F8DD; margin: 0 0 14px 0; }
-    p { font-size: 15px; line-height: 1.6; color: #cadab1; margin: 0 0 16px 0; }
-    .otp-container { text-align: center; margin: 32px 0; padding: 24px; background-color: #082D34; border: 1px solid #144e59; border-radius: 14px; }
-    .otp-code { display: inline-block; background-color: #F1F8DD; color: #082D34; font-size: 38px; font-weight: 900; letter-spacing: 12px; padding: 14px 28px 14px 40px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; box-shadow: 0 6px 18px rgba(0,0,0,0.35); }
-    .otp-label { font-size: 11px; text-transform: uppercase; font-weight: 700; color: #82a88e; letter-spacing: 2px; margin-bottom: 12px; }
-    .expiry { font-size: 13px; color: #cadab1; margin-top: 14px; font-weight: 600; }
-    .notice { background: rgba(241, 248, 221, 0.05); border: 1px solid rgba(241, 248, 221, 0.15); border-radius: 10px; padding: 14px; font-size: 13px; color: #cadab1; margin-top: 24px; line-height: 1.5; }
-    .footer { text-align: center; font-size: 12px; color: #82a88e; margin-top: 32px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 14px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .otp-container { text-align: center; margin: 28px 0; padding: 24px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; }
+    .otp-code { display: inline-block; background-color: #052659; color: #FFFFFF; font-size: 38px; font-weight: 900; letter-spacing: 12px; padding: 14px 28px 14px 40px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; box-shadow: 0 6px 18px rgba(5, 38, 89, 0.25); }
+    .otp-label { font-size: 11px; text-transform: uppercase; font-weight: 800; color: #5483B3; letter-spacing: 2px; margin-bottom: 12px; }
+    .expiry { font-size: 13px; color: #1E4D7B; margin-top: 14px; font-weight: 600; }
+    .notice { background: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 10px; padding: 14px; font-size: 13px; color: #1E4D7B; margin-top: 24px; line-height: 1.5; }
+    .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 32px; }
   </style>
 </head>
 <body>
@@ -376,7 +381,7 @@ Sent by HROS
     <div class="logo-badge">H</div>
     <h1>Password Reset Verification</h1>
     <p>Hello <strong>${params.userName}</strong>,</p>
-    <p>We received a request to reset the password for your HROS <strong>${roleText}</strong> account (<span style="color:#F1F8DD;">${params.to}</span>).</p>
+    <p>We received a request to reset the password for your HROS <strong>${roleText}</strong> account (<span style="color:#052659; font-weight:600;">${params.to}</span>).</p>
     
     <div class="otp-container">
       <div class="otp-label">Your One-Time Password (OTP)</div>
@@ -384,12 +389,12 @@ Sent by HROS
       <div class="expiry">⏱ Valid for <strong>${expiresMinutes} minutes</strong></div>
     </div>
 
-    <p style="font-size: 14px; color: #cadab1;">
+    <p style="font-size: 14px; color: #1E4D7B;">
       Enter this 6-digit code on the HROS password reset page to verify your identity and set a new password.
     </p>
 
     <div class="notice">
-      <strong>Security Notice:</strong> If you did not initiate this password reset request, you can safely ignore this email. Your current password remains unchanged and secure.
+      <strong style="color:#052659;">Security Notice:</strong> If you did not initiate this password reset request, you can safely ignore this email. Your current password remains unchanged and secure.
     </div>
 
     <div class="footer">
@@ -448,20 +453,20 @@ Sent by HROS Security & Workspace Governance
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${subject}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #082D34; margin: 0; padding: 32px 16px; color: #F1F8DD; }
-    .card { max-width: 600px; margin: 0 auto; background-color: #0c3840; border-radius: 16px; border: 1px solid #144e59; padding: 40px 32px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #F1F8DD; color: #082D34; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
-    h1 { font-size: 24px; font-weight: 800; color: #F1F8DD; margin: 0 0 12px 0; }
-    p { font-size: 15px; line-height: 1.6; color: #cadab1; margin: 0 0 16px 0; }
-    .meta-box { background-color: #082D34; border-radius: 12px; border: 1px solid #144e59; padding: 20px; margin: 24px 0; }
-    .meta-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #0e3740; font-size: 14px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
+    h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 12px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .meta-box { background-color: #F0F8FF; border-radius: 12px; border: 1px solid #C1E8FF; padding: 20px; margin: 24px 0; }
+    .meta-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #C1E8FF; font-size: 14px; }
     .meta-row:last-child { border-bottom: none; }
-    .meta-label { color: #82a88e; font-weight: 600; }
-    .meta-val { color: #F1F8DD; font-weight: 700; }
-    .btn-approve { display: inline-block; background-color: #10B981; color: #ffffff !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 28px; border-radius: 10px; margin: 8px; text-align: center; }
-    .btn-reject { display: inline-block; background-color: #EF4444; color: #ffffff !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 28px; border-radius: 10px; margin: 8px; text-align: center; }
-    .footer { text-align: center; font-size: 12px; color: #82a88e; margin-top: 32px; }
-    .notice { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; padding: 12px; font-size: 13px; color: #fca5a5; margin-top: 20px; }
+    .meta-label { color: #5483B3; font-weight: 600; }
+    .meta-val { color: #052659; font-weight: 700; }
+    .btn-approve { display: inline-block; background-color: #059669; color: #ffffff !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 28px; border-radius: 10px; margin: 8px; text-align: center; box-shadow: 0 4px 14px rgba(5, 150, 105, 0.25); }
+    .btn-reject { display: inline-block; background-color: #E11D48; color: #ffffff !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 28px; border-radius: 10px; margin: 8px; text-align: center; box-shadow: 0 4px 14px rgba(225, 29, 72, 0.25); }
+    .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 32px; }
+    .notice { background: rgba(225, 29, 72, 0.08); border: 1px solid rgba(225, 29, 72, 0.25); border-radius: 8px; padding: 12px; font-size: 13px; color: #BE123C; margin-top: 20px; }
   </style>
 </head>
 <body>
@@ -482,7 +487,7 @@ Sent by HROS Security & Workspace Governance
       ${params.phone ? `<div class="meta-row"><span class="meta-label">Phone Number:</span><span class="meta-val">${params.phone}</span></div>` : ''}
       <div class="meta-row">
         <span class="meta-label">Requested Role:</span>
-        <span class="meta-val" style="color:#34D399;">ADMIN (Full Control)</span>
+        <span class="meta-val" style="color:#059669;">ADMIN (Full Control)</span>
       </div>
       ${params.department ? `<div class="meta-row"><span class="meta-label">Department:</span><span class="meta-val">${params.department}</span></div>` : ''}
       ${params.jobTitle ? `<div class="meta-row"><span class="meta-label">Job Title:</span><span class="meta-val">${params.jobTitle}</span></div>` : ''}
@@ -560,13 +565,13 @@ Note: The user cannot log in until you grant permission.
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${subject}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #082D34; margin: 0; padding: 32px 16px; color: #F1F8DD; }
-    .card { max-width: 560px; margin: 0 auto; background-color: #0c3840; border-radius: 16px; border: 1px solid #144e59; padding: 40px 32px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #F1F8DD; color: #082D34; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
-    h1 { font-size: 24px; font-weight: 800; color: #F1F8DD; margin: 0 0 16px 0; }
-    p { font-size: 15px; line-height: 1.6; color: #cadab1; margin: 0 0 16px 0; }
-    .btn { display: inline-block; background-color: #F1F8DD; color: #082D34 !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; }
-    .footer { text-align: center; font-size: 12px; color: #82a88e; margin-top: 32px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
+    h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
+    .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 32px; }
   </style>
 </head>
 <body>
