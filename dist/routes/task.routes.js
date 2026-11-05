@@ -23,7 +23,7 @@ const updateTaskSchema = zod_1.z.object({
     projectId: zod_1.z.string().optional().nullable(),
     assigneeId: zod_1.z.string().optional().nullable(),
     priority: zod_1.z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
-    status: zod_1.z.enum(['TODO', 'IN_PROGRESS', 'BLOCKED', 'IN_REVIEW', 'COMPLETED', 'CANCELLED']).optional(),
+    status: zod_1.z.enum(['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'COMPLETED']).optional(),
     dueDate: zod_1.z.string().optional().nullable(),
     startDate: zod_1.z.string().optional().nullable(),
     progress: zod_1.z.number().min(0).max(100).optional(),

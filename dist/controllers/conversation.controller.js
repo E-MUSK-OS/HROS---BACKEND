@@ -5,6 +5,8 @@ const prisma_1 = require("../database/prisma");
 const socket_service_1 = require("../services/socket.service");
 const notification_service_1 = require("../services/notification.service");
 const client_1 = require("@prisma/client");
+// Resilient wrapper to ensure complete forward-compatibility across IDE language servers and generated schemas
+const db = prisma_1.prisma;
 class ConversationController {
     // List all conversations for current user (direct messages and project channels)
     static async listConversations(req, res, next) {
@@ -178,26 +180,58 @@ class ConversationController {
             const userId = req.user.userId;
             const page = parseInt(req.query.page) || 1;
             const limit = parseInt(req.query.limit) || 50;
+            // Verify conversation exists
+            const conversation = await prisma_1.prisma.conversation.findUnique({
+                where: { id },
+                select: { id: true },
+            });
+            if (!conversation) {
+                res.status(404).json({ success: false, error: { message: 'Conversation not found' } });
+                return;
+            }
             // Verify membership
-            const membership = await prisma_1.prisma.conversationMembership.findUnique({
+            const membership = await db.conversationMembership.findFirst({
                 where: {
-                    conversationId_userId: {
-                        conversationId: id,
-                        userId,
-                    },
+                    conversationId: id,
+                    userId,
                 },
             });
-            if (!membership && req.user.role !== 'ADMIN') {
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
                 res.status(403).json({ success: false, error: { message: 'Access denied to this conversation' } });
                 return;
             }
+            const messageWhere = {
+                conversationId: id,
+                deletedForUsers: {
+                    none: { userId },
+                },
+            };
             const [total, messages] = await Promise.all([
-                prisma_1.prisma.message.count({ where: { conversationId: id } }),
-                prisma_1.prisma.message.findMany({
-                    where: { conversationId: id },
+                db.message.count({ where: messageWhere }),
+                db.message.findMany({
+                    where: messageWhere,
                     include: {
                         sender: {
                             select: { id: true, fullName: true, avatarUrl: true, role: true },
+                        },
+                        replyTo: {
+                            select: {
+                                id: true,
+                                content: true,
+                                attachmentUrl: true,
+                                isDeleted: true,
+                                sender: {
+                                    select: { id: true, fullName: true, avatarUrl: true },
+                                },
+                            },
+                        },
+                        reactions: {
+                            include: {
+                                user: {
+                                    select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, jobTitle: true },
+                                },
+                            },
                         },
                     },
                     orderBy: { createdAt: 'desc' },
@@ -277,6 +311,51 @@ class ConversationController {
             next(error);
         }
     }
+    // Get all media, documents, and links in a conversation (WhatsApp style)
+    static async getConversationMedia(req, res, next) {
+        try {
+            const id = req.params.id;
+            const userId = req.user.userId;
+            // Verify membership or admin
+            const membership = await db.conversationMembership.findFirst({
+                where: { conversationId: id, userId },
+            });
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied' } });
+                return;
+            }
+            const messages = await db.message.findMany({
+                where: {
+                    conversationId: id,
+                    isDeleted: false,
+                    deletedForUsers: {
+                        none: { userId },
+                    },
+                    OR: [
+                        { attachmentUrl: { not: null } },
+                        { content: { contains: 'http' } },
+                    ],
+                },
+                include: {
+                    sender: {
+                        select: { id: true, fullName: true, avatarUrl: true, role: true },
+                    },
+                },
+                orderBy: { createdAt: 'desc' },
+                take: 300,
+            });
+            res.json({
+                success: true,
+                data: {
+                    messages,
+                },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     // Mark all messages in a conversation as seen
     static async markAsRead(req, res, next) {
         try {
@@ -326,7 +405,7 @@ class ConversationController {
     static async sendMessage(req, res, next) {
         try {
             const id = req.params.id;
-            const { content, attachmentUrl } = req.body;
+            const { content, attachmentUrl, replyToId } = req.body;
             const userId = req.user.userId;
             const cleanContent = content ? content.trim() : '';
             if (!cleanContent && !attachmentUrl) {
@@ -334,28 +413,105 @@ class ConversationController {
                 return;
             }
             // Verify membership
-            const membership = await prisma_1.prisma.conversationMembership.findUnique({
+            const membership = await db.conversationMembership.findFirst({
                 where: {
-                    conversationId_userId: {
-                        conversationId: id,
-                        userId,
-                    },
+                    conversationId: id,
+                    userId,
                 },
             });
-            if (!membership && req.user.role !== 'ADMIN') {
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
                 res.status(403).json({ success: false, error: { message: 'Not a member of this conversation' } });
                 return;
             }
-            const message = await prisma_1.prisma.message.create({
+            // Validate replyToId if provided
+            let validReplyToId = null;
+            let originalReplyMessage = null;
+            if (replyToId && typeof replyToId === 'string') {
+                originalReplyMessage = await db.message.findFirst({
+                    where: { id: replyToId, conversationId: id },
+                    include: {
+                        sender: {
+                            select: { id: true, fullName: true, avatarUrl: true },
+                        },
+                    },
+                });
+                if (originalReplyMessage) {
+                    validReplyToId = originalReplyMessage.id;
+                }
+            }
+            // Prevent accidental rapid duplicate replies within 2 seconds
+            if (cleanContent && !attachmentUrl && !validReplyToId) {
+                const recentDuplicate = await db.message.findFirst({
+                    where: {
+                        conversationId: id,
+                        senderId: userId,
+                        content: cleanContent,
+                        createdAt: {
+                            gte: new Date(Date.now() - 2000),
+                        },
+                    },
+                    include: {
+                        sender: {
+                            select: { id: true, fullName: true, avatarUrl: true, role: true },
+                        },
+                        replyTo: {
+                            select: {
+                                id: true,
+                                content: true,
+                                attachmentUrl: true,
+                                isDeleted: true,
+                                sender: {
+                                    select: { id: true, fullName: true, avatarUrl: true },
+                                },
+                            },
+                        },
+                        reactions: {
+                            include: {
+                                user: {
+                                    select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, jobTitle: true },
+                                },
+                            },
+                        },
+                    },
+                });
+                if (recentDuplicate) {
+                    res.status(200).json({
+                        success: true,
+                        data: { message: recentDuplicate, duplicate: true },
+                    });
+                    return;
+                }
+            }
+            const message = await db.message.create({
                 data: {
                     conversationId: id,
                     senderId: userId,
                     content: cleanContent || 'Sent an attachment',
                     attachmentUrl: attachmentUrl || null,
+                    replyToId: validReplyToId,
                 },
                 include: {
                     sender: {
                         select: { id: true, fullName: true, avatarUrl: true, role: true },
+                    },
+                    replyTo: {
+                        select: {
+                            id: true,
+                            content: true,
+                            attachmentUrl: true,
+                            isDeleted: true,
+                            sender: {
+                                select: { id: true, fullName: true, avatarUrl: true },
+                            },
+                        },
+                    },
+                    reactions: {
+                        include: {
+                            user: {
+                                select: { id: true, fullName: true, avatarUrl: true },
+                            },
+                        },
                     },
                 },
             });
@@ -378,19 +534,30 @@ class ConversationController {
             for (const m of otherMembers) {
                 // Direct socket delivery to recipient's private user channel
                 socket_service_1.SocketService.notifyUser(m.userId, 'new_message', message);
+                const isReplyingToThisMember = originalReplyMessage &&
+                    originalReplyMessage.senderId === m.userId &&
+                    originalReplyMessage.senderId !== userId;
+                const notifTitle = isReplyingToThisMember
+                    ? `💬 ${req.user.fullName} replied to your message`
+                    : `💬 ${req.user.fullName}`;
+                const notifMessage = isReplyingToThisMember
+                    ? `"${(originalReplyMessage.content || 'attachment').substring(0, 30)}..." -> ${snippet}`
+                    : snippet;
                 socket_service_1.SocketService.notifyUser(m.userId, 'chat_notification', {
                     conversationId: id,
                     messageId: message.id,
                     senderId: userId,
                     senderName: req.user.fullName,
-                    snippet,
+                    senderAvatarUrl: message.sender?.avatarUrl || null,
+                    snippet: notifMessage,
+                    isReply: isReplyingToThisMember,
                 });
                 // Persist in-app notification, deliver Web Push, and sync unread counter
                 await notification_service_1.NotificationService.create({
                     userId: m.userId,
                     actorId: userId,
-                    title: `💬 ${req.user.fullName}`,
-                    message: snippet,
+                    title: notifTitle,
+                    message: notifMessage,
                     type: client_1.NotificationType.CHAT_MESSAGE,
                     link: `/chat?c=${id}`,
                     priority: 'NORMAL',
@@ -398,6 +565,9 @@ class ConversationController {
                         conversationId: id,
                         messageId: message.id,
                         senderId: userId,
+                        senderName: req.user.fullName,
+                        senderAvatarUrl: message.sender?.avatarUrl || null,
+                        replyToId: validReplyToId,
                     },
                 }).catch((err) => {
                     console.warn('[SendMessage] NotificationService.create error:', err);
@@ -406,6 +576,603 @@ class ConversationController {
             res.status(201).json({
                 success: true,
                 data: { message },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    // React to a message (toggle emoji reaction)
+    static async reactToMessage(req, res, next) {
+        try {
+            const conversationId = req.params.id;
+            const messageId = req.params.messageId;
+            const { emoji } = req.body;
+            const userId = req.user.userId;
+            // Verify conversation membership
+            const membership = await db.conversationMembership.findFirst({
+                where: {
+                    conversationId,
+                    userId,
+                },
+            });
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied' } });
+                return;
+            }
+            const message = await db.message.findFirst({
+                where: { id: messageId, conversationId },
+            });
+            if (!message) {
+                res.status(404).json({ success: false, error: { message: 'Message not found' } });
+                return;
+            }
+            if (message.isDeleted) {
+                res.status(400).json({ success: false, error: { message: 'Cannot react to a deleted message' } });
+                return;
+            }
+            // Check existing reaction by this user on this message
+            const existingReaction = await db.messageReaction.findFirst({
+                where: {
+                    messageId,
+                    userId,
+                },
+            });
+            if (existingReaction) {
+                if (existingReaction.emoji === emoji) {
+                    // Same emoji: toggle off (remove reaction)
+                    await db.messageReaction.delete({
+                        where: { id: existingReaction.id },
+                    });
+                }
+                else {
+                    // Different emoji: update to new emoji
+                    await db.messageReaction.update({
+                        where: { id: existingReaction.id },
+                        data: { emoji },
+                    });
+                }
+            }
+            else {
+                // Add new reaction
+                await db.messageReaction.create({
+                    data: {
+                        messageId,
+                        userId,
+                        emoji,
+                    },
+                });
+            }
+            // Fetch all updated reactions for this message
+            const reactions = await db.messageReaction.findMany({
+                where: { messageId },
+                include: {
+                    user: {
+                        select: { id: true, fullName: true, avatarUrl: true },
+                    },
+                },
+                orderBy: { createdAt: 'asc' },
+            });
+            // Broadcast real-time update
+            socket_service_1.SocketService.broadcastToConversation(conversationId, 'message_reaction_updated', {
+                conversationId,
+                messageId,
+                reactions,
+            });
+            const members = await prisma_1.prisma.conversationMembership.findMany({
+                where: { conversationId, userId: { not: userId } },
+                select: { userId: true },
+            });
+            for (const m of members) {
+                socket_service_1.SocketService.notifyUser(m.userId, 'message_reaction_updated', {
+                    conversationId,
+                    messageId,
+                    reactions,
+                });
+            }
+            // If a reaction was added or changed (not removed), notify the original message sender with desktop alert
+            const isReactionActive = !existingReaction || existingReaction.emoji !== emoji;
+            if (isReactionActive && message.senderId !== userId) {
+                const snippet = (message.content || 'attachment').substring(0, 60);
+                const notifTitle = `${emoji} ${req.user.fullName} reacted to your message`;
+                const notifMessage = `"${snippet}"`;
+                const userReaction = reactions.find((r) => r.userId === userId);
+                socket_service_1.SocketService.notifyUser(message.senderId, 'chat_notification', {
+                    conversationId,
+                    messageId,
+                    senderId: userId,
+                    senderName: req.user.fullName,
+                    senderAvatarUrl: userReaction?.user?.avatarUrl || undefined,
+                    title: notifTitle,
+                    snippet: notifMessage,
+                    type: 'REACTION',
+                });
+                await notification_service_1.NotificationService.create({
+                    userId: message.senderId,
+                    actorId: userId,
+                    title: notifTitle,
+                    message: notifMessage,
+                    type: client_1.NotificationType.CHAT_MESSAGE,
+                    link: `/chat?c=${conversationId}`,
+                    priority: 'NORMAL',
+                    metadata: {
+                        conversationId,
+                        messageId,
+                        emoji,
+                        senderId: userId,
+                        action: 'reaction',
+                    },
+                }).catch((err) => console.warn('[ReactMessage] Notification error:', err));
+            }
+            res.json({
+                success: true,
+                data: { messageId, reactions },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    // Edit a message
+    static async editMessage(req, res, next) {
+        try {
+            const conversationId = req.params.id;
+            const messageId = req.params.messageId;
+            const { content } = req.body;
+            const userId = req.user.userId;
+            // Verify membership
+            const membership = await db.conversationMembership.findFirst({
+                where: {
+                    conversationId,
+                    userId,
+                },
+            });
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied' } });
+                return;
+            }
+            const message = await db.message.findFirst({
+                where: { id: messageId, conversationId },
+            });
+            if (!message) {
+                res.status(404).json({ success: false, error: { message: 'Message not found' } });
+                return;
+            }
+            if (message.senderId !== userId) {
+                res.status(403).json({ success: false, error: { message: 'You can only edit your own messages' } });
+                return;
+            }
+            if (message.isDeleted) {
+                res.status(400).json({ success: false, error: { message: 'Cannot edit a deleted message' } });
+                return;
+            }
+            const trimmedContent = content ? content.trim() : '';
+            if (!trimmedContent) {
+                res.status(400).json({ success: false, error: { message: 'Message content cannot be empty' } });
+                return;
+            }
+            // Preserve edit history
+            const prevHistory = Array.isArray(message.editHistory) ? message.editHistory : [];
+            const newHistory = [
+                ...prevHistory,
+                {
+                    content: message.content,
+                    editedAt: new Date().toISOString(),
+                },
+            ];
+            const updated = await db.message.update({
+                where: { id: messageId },
+                data: {
+                    content: trimmedContent,
+                    isEdited: true,
+                    editedAt: new Date(),
+                    editHistory: newHistory,
+                },
+                include: {
+                    sender: {
+                        select: { id: true, fullName: true, avatarUrl: true, role: true },
+                    },
+                    replyTo: {
+                        select: {
+                            id: true,
+                            content: true,
+                            attachmentUrl: true,
+                            isDeleted: true,
+                            sender: {
+                                select: { id: true, fullName: true, avatarUrl: true },
+                            },
+                        },
+                    },
+                    reactions: {
+                        include: {
+                            user: {
+                                select: { id: true, fullName: true, avatarUrl: true },
+                            },
+                        },
+                    },
+                },
+            });
+            // Broadcast real-time update
+            socket_service_1.SocketService.broadcastToConversation(conversationId, 'message_edited', updated);
+            const members = await prisma_1.prisma.conversationMembership.findMany({
+                where: { conversationId, userId: { not: userId } },
+                select: { userId: true },
+            });
+            for (const m of members) {
+                socket_service_1.SocketService.notifyUser(m.userId, 'message_edited', updated);
+            }
+            res.json({
+                success: true,
+                data: { message: updated },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    // Delete a message (for_me or for_everyone)
+    static async deleteMessage(req, res, next) {
+        try {
+            const conversationId = req.params.id;
+            const messageId = req.params.messageId;
+            const mode = (req.body?.mode || req.query?.mode || 'for_me');
+            const userId = req.user.userId;
+            // Verify membership
+            const membership = await db.conversationMembership.findFirst({
+                where: {
+                    conversationId,
+                    userId,
+                },
+            });
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied' } });
+                return;
+            }
+            const message = await db.message.findFirst({
+                where: { id: messageId, conversationId },
+            });
+            if (!message) {
+                res.status(404).json({ success: false, error: { message: 'Message not found' } });
+                return;
+            }
+            if (mode === 'for_everyone') {
+                const canDeleteForEveryone = message.senderId === userId || isPrivileged;
+                if (!canDeleteForEveryone) {
+                    res.status(403).json({
+                        success: false,
+                        error: { message: 'Only the sender or an administrator can delete this message for everyone' },
+                    });
+                    return;
+                }
+                // Delete all reactions associated with this message
+                await db.messageReaction.deleteMany({
+                    where: { messageId },
+                });
+                // Set message as deleted placeholder
+                const updated = await db.message.update({
+                    where: { id: messageId },
+                    data: {
+                        isDeleted: true,
+                        deletedAt: new Date(),
+                        content: 'This message was deleted',
+                        attachmentUrl: null,
+                    },
+                    include: {
+                        sender: {
+                            select: { id: true, fullName: true, avatarUrl: true, role: true },
+                        },
+                        replyTo: {
+                            select: {
+                                id: true,
+                                content: true,
+                                attachmentUrl: true,
+                                isDeleted: true,
+                                sender: {
+                                    select: { id: true, fullName: true, avatarUrl: true },
+                                },
+                            },
+                        },
+                        reactions: {
+                            include: {
+                                user: {
+                                    select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, jobTitle: true },
+                                },
+                            },
+                        },
+                    },
+                });
+                // Broadcast to all participants in conversation
+                socket_service_1.SocketService.broadcastToConversation(conversationId, 'message_deleted', {
+                    conversationId,
+                    messageId,
+                    mode: 'for_everyone',
+                    message: updated,
+                });
+                const members = await prisma_1.prisma.conversationMembership.findMany({
+                    where: { conversationId, userId: { not: userId } },
+                    select: { userId: true },
+                });
+                for (const m of members) {
+                    socket_service_1.SocketService.notifyUser(m.userId, 'message_deleted', {
+                        conversationId,
+                        messageId,
+                        mode: 'for_everyone',
+                        message: updated,
+                    });
+                }
+                res.json({
+                    success: true,
+                    data: { mode: 'for_everyone', message: updated },
+                });
+                return;
+            }
+            else {
+                // Delete for me
+                const existingDeleted = await db.messageDeletedForUser.findFirst({
+                    where: { messageId, userId },
+                });
+                if (!existingDeleted) {
+                    await db.messageDeletedForUser.create({
+                        data: {
+                            messageId,
+                            userId,
+                        },
+                    });
+                }
+                // Notify this user's socket connections
+                socket_service_1.SocketService.notifyUser(userId, 'message_deleted', {
+                    conversationId,
+                    messageId,
+                    mode: 'for_me',
+                });
+                res.json({
+                    success: true,
+                    data: { mode: 'for_me', messageId },
+                });
+                return;
+            }
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    // Toggle Pin/Unpin on a message
+    static async togglePinMessage(req, res, next) {
+        try {
+            const conversationId = req.params.id;
+            const messageId = req.params.messageId;
+            const userId = req.user.userId;
+            // Verify membership or admin
+            const membership = await db.conversationMembership.findFirst({
+                where: { conversationId, userId },
+            });
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            if (!membership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied' } });
+                return;
+            }
+            const message = await db.message.findFirst({
+                where: { id: messageId, conversationId },
+            });
+            if (!message) {
+                res.status(404).json({ success: false, error: { message: 'Message not found' } });
+                return;
+            }
+            if (message.isDeleted) {
+                res.status(400).json({ success: false, error: { message: 'Cannot pin a deleted message' } });
+                return;
+            }
+            // If already pinned, only the user who pinned it (or admin) can unpin it
+            if (message.isPinned) {
+                const isPinner = message.pinnedById === userId;
+                if (!isPinner && !isPrivileged) {
+                    res.status(403).json({
+                        success: false,
+                        error: { message: 'Only the person who pinned this message can unpin it' },
+                    });
+                    return;
+                }
+            }
+            const nextPinnedState = !message.isPinned;
+            const updated = await db.message.update({
+                where: { id: messageId },
+                data: {
+                    isPinned: nextPinnedState,
+                    pinnedAt: nextPinnedState ? new Date() : null,
+                    pinnedById: nextPinnedState ? userId : null,
+                },
+                include: {
+                    sender: {
+                        select: { id: true, fullName: true, avatarUrl: true, role: true },
+                    },
+                    reactions: {
+                        include: {
+                            user: { select: { id: true, fullName: true, avatarUrl: true } },
+                        },
+                    },
+                    replyTo: {
+                        include: {
+                            sender: { select: { id: true, fullName: true, avatarUrl: true } },
+                        },
+                    },
+                },
+            });
+            // Broadcast pin event to all participants
+            socket_service_1.SocketService.broadcastToConversation(conversationId, 'message_pinned', {
+                conversationId,
+                messageId,
+                isPinned: nextPinnedState,
+                pinnedAt: updated.pinnedAt,
+                pinnedById: updated.pinnedById,
+                message: updated,
+            });
+            const members = await db.conversationMembership.findMany({
+                where: { conversationId },
+                select: { userId: true },
+            });
+            for (const m of members) {
+                socket_service_1.SocketService.notifyUser(m.userId, 'message_pinned', {
+                    conversationId,
+                    messageId,
+                    isPinned: nextPinnedState,
+                    pinnedAt: updated.pinnedAt,
+                    pinnedById: updated.pinnedById,
+                    message: updated,
+                });
+            }
+            // If message was pinned, deliver desktop notification and in-app alert to members
+            if (nextPinnedState) {
+                const snippet = (message.content || 'attachment').substring(0, 70);
+                const notifTitle = `📌 ${req.user.fullName} pinned a message`;
+                const notifMessage = `"${snippet}"`;
+                for (const m of members) {
+                    if (m.userId === userId)
+                        continue;
+                    socket_service_1.SocketService.notifyUser(m.userId, 'chat_notification', {
+                        conversationId,
+                        messageId,
+                        senderId: userId,
+                        senderName: req.user.fullName,
+                        title: notifTitle,
+                        snippet: notifMessage,
+                        type: 'PIN',
+                    });
+                    await notification_service_1.NotificationService.create({
+                        userId: m.userId,
+                        actorId: userId,
+                        title: notifTitle,
+                        message: notifMessage,
+                        type: client_1.NotificationType.CHAT_MESSAGE,
+                        link: `/chat?c=${conversationId}`,
+                        priority: 'NORMAL',
+                        metadata: {
+                            conversationId,
+                            messageId,
+                            senderId: userId,
+                            action: 'pin',
+                        },
+                    }).catch((err) => console.warn('[PinMessage] Notification error:', err));
+                }
+            }
+            res.json({
+                success: true,
+                data: {
+                    message: updated,
+                    isPinned: nextPinnedState,
+                },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    // Forward message to one or more conversations
+    static async forwardMessages(req, res, next) {
+        try {
+            const sourceConversationId = req.params.id;
+            const { messageId, targetConversationIds } = req.body;
+            const userId = req.user.userId;
+            const isPrivileged = req.user.role === client_1.Role.ADMIN || Boolean(req.user.isSuperAdmin);
+            // Verify access to source conversation
+            const sourceMembership = await db.conversationMembership.findFirst({
+                where: { conversationId: sourceConversationId, userId },
+            });
+            if (!sourceMembership && !isPrivileged) {
+                res.status(403).json({ success: false, error: { message: 'Access denied to source chat' } });
+                return;
+            }
+            const sourceMessage = await db.message.findFirst({
+                where: { id: messageId, conversationId: sourceConversationId },
+            });
+            if (!sourceMessage || sourceMessage.isDeleted) {
+                res.status(404).json({ success: false, error: { message: 'Source message not found or deleted' } });
+                return;
+            }
+            if (!Array.isArray(targetConversationIds) || targetConversationIds.length === 0) {
+                res.status(400).json({ success: false, error: { message: 'Please select at least one chat to forward to' } });
+                return;
+            }
+            const createdMessages = [];
+            for (const targetId of targetConversationIds) {
+                // Verify user is member of target conversation
+                const targetMembership = await db.conversationMembership.findFirst({
+                    where: { conversationId: targetId, userId },
+                });
+                if (!targetMembership && !isPrivileged) {
+                    continue; // skip unauthorized targets
+                }
+                const newMsg = await db.message.create({
+                    data: {
+                        conversationId: targetId,
+                        senderId: userId,
+                        content: sourceMessage.content || '',
+                        attachmentUrl: sourceMessage.attachmentUrl,
+                        isForwarded: true,
+                    },
+                    include: {
+                        sender: {
+                            select: { id: true, fullName: true, avatarUrl: true, role: true },
+                        },
+                        reactions: {
+                            include: {
+                                user: { select: { id: true, fullName: true, avatarUrl: true } },
+                            },
+                        },
+                    },
+                });
+                // Update conversation timestamp
+                await db.conversation.update({
+                    where: { id: targetId },
+                    data: { updatedAt: new Date() },
+                });
+                // Broadcast to target conversation
+                socket_service_1.SocketService.broadcastToConversation(targetId, 'new_message', newMsg);
+                // Notify other members of target conversation
+                const targetMembers = await db.conversationMembership.findMany({
+                    where: { conversationId: targetId, userId: { not: userId } },
+                    select: { userId: true },
+                });
+                for (const tm of targetMembers) {
+                    const snippet = (sourceMessage.content || 'Forwarded an attachment').substring(0, 80);
+                    const notifTitle = `↪️ Forwarded message from ${req.user.fullName}`;
+                    const notifMessage = `"${snippet}"`;
+                    socket_service_1.SocketService.notifyUser(tm.userId, 'new_message', newMsg);
+                    socket_service_1.SocketService.notifyUser(tm.userId, 'chat_notification', {
+                        conversationId: targetId,
+                        messageId: newMsg.id,
+                        senderId: userId,
+                        senderName: req.user.fullName,
+                        title: notifTitle,
+                        snippet: notifMessage,
+                        isForwarded: true,
+                    });
+                    await notification_service_1.NotificationService.create({
+                        userId: tm.userId,
+                        actorId: userId,
+                        title: notifTitle,
+                        message: notifMessage,
+                        type: client_1.NotificationType.CHAT_MESSAGE,
+                        link: `/chat?c=${targetId}`,
+                        priority: 'NORMAL',
+                        metadata: {
+                            conversationId: targetId,
+                            messageId: newMsg.id,
+                            senderId: userId,
+                            isForwarded: true,
+                        },
+                    }).catch((err) => console.warn('[ForwardMessage] Notification error:', err));
+                }
+                createdMessages.push(newMsg);
+            }
+            res.json({
+                success: true,
+                data: {
+                    messages: createdMessages,
+                    count: createdMessages.length,
+                },
             });
         }
         catch (error) {

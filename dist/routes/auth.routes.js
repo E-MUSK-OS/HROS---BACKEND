@@ -42,7 +42,7 @@ const registerSchema = zod_1.z.object({
     email: zod_1.z.string().email('Valid email address is required'),
     password: zod_1.z.string().min(6, 'Password must be at least 6 characters'),
     role: zod_1.z.enum(['ADMIN', 'USER', 'MASTER_ADMIN']).default('USER'),
-    phone: zod_1.z.string().optional(),
+    phone: zod_1.z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(zod_1.z.literal('')),
     department: zod_1.z.string().optional(),
     jobTitle: zod_1.z.string().optional(),
 });

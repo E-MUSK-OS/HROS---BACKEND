@@ -444,6 +444,10 @@ class InvitationController {
                 });
                 return;
             }
+            const existingUserWithEmail = await prisma_1.prisma.user.findFirst({
+                where: { email: { equals: invitation.email.toLowerCase().trim(), mode: 'insensitive' } },
+                select: { dateOfBirth: true },
+            });
             // Safe return - does not expose token hashes
             res.json({
                 success: true,
@@ -454,6 +458,9 @@ class InvitationController {
                     jobTitle: invitation.jobTitle,
                     inviterName: invitation.invitedBy?.fullName || 'Workspace Admin',
                     workspaceName: 'HROS',
+                    existingDateOfBirth: existingUserWithEmail?.dateOfBirth
+                        ? existingUserWithEmail.dateOfBirth.toISOString().split('T')[0]
+                        : null,
                 },
             });
         }
@@ -464,7 +471,7 @@ class InvitationController {
     // Public: Complete registration and accept invitation
     static async acceptInvitation(req, res, next) {
         try {
-            const { token, fullName, password, phone, department, jobTitle, timezone } = req.body;
+            const { token, fullName, password, phone, department, jobTitle, timezone, dateOfBirth } = req.body;
             if (!token || !fullName || !password) {
                 res.status(400).json({
                     success: false,
@@ -490,6 +497,38 @@ class InvitationController {
                 });
                 return;
             }
+            let effectiveDob = dateOfBirth;
+            if (!effectiveDob) {
+                const existingUserWithEmail = await prisma_1.prisma.user.findFirst({
+                    where: { email: { equals: invitation.email.toLowerCase().trim(), mode: 'insensitive' } },
+                    select: { dateOfBirth: true },
+                });
+                if (existingUserWithEmail?.dateOfBirth) {
+                    effectiveDob = existingUserWithEmail.dateOfBirth.toISOString().split('T')[0];
+                }
+            }
+            if (!effectiveDob) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Date of Birth is required before completing onboarding.' },
+                });
+                return;
+            }
+            const parsedDob = new Date(effectiveDob);
+            if (isNaN(parsedDob.getTime())) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Date of Birth must be a valid date.' },
+                });
+                return;
+            }
+            if (parsedDob > new Date()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Date of Birth cannot be in the future.' },
+                });
+                return;
+            }
             // Prevent duplicate account (strictly one account per email)
             const normalizedEmail = invitation.email.toLowerCase().trim();
             const existingUser = await prisma_1.prisma.user.findFirst({
@@ -503,6 +542,18 @@ class InvitationController {
                 return;
             }
             const passwordHash = await auth_service_1.AuthService.hashPassword(password);
+            let cleanPhone = null;
+            if (phone && phone.toString().trim()) {
+                const digits = phone.toString().trim().replace(/\D/g, '');
+                if (digits.length !== 10) {
+                    res.status(400).json({
+                        success: false,
+                        error: { message: 'Phone number must be exactly 10 digits.' },
+                    });
+                    return;
+                }
+                cleanPhone = digits;
+            }
             // Determine userCode: prefer invitation.userCode, or generate next sequential code
             const userCodeToAssign = invitation.userCode || (await userCode_service_1.UserCodeService.getNextUserCode());
             // Transactional: Create User with USER role, mark invitation ACCEPTED
@@ -515,10 +566,12 @@ class InvitationController {
                         role: client_1.Role.USER, // Mandatory USER role
                         status: client_1.AccountStatus.ACTIVE,
                         userCode: userCodeToAssign,
-                        phone: phone || null,
+                        phone: cleanPhone,
                         department: department || invitation.department || null,
                         jobTitle: jobTitle || invitation.jobTitle || null,
                         timezone: timezone || 'UTC',
+                        dateOfBirth: parsedDob,
+                        showBirthdayToTeam: true,
                         adminId: invitation.invitedById,
                     },
                 }),

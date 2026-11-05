@@ -3,11 +3,16 @@ import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { UserCodeService } from '../services/userCode.service';
 import { AccountStatus, Role, ConversationType } from '@prisma/client';
+import { TokenPayload } from '../services/auth.service';
+
+export interface AuthenticatedRequest extends Request {
+  user?: TokenPayload;
+}
 
 export class UserController {
   // Admin: List all team members with search, filters, pagination, and task counts
   // Scoped strictly to the Company Admin's company (or all if Master Admin)
-  static async listMembers(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async listMembers(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const user = req.user!;
       const page = parseInt(req.query.page as string) || 1;
@@ -107,7 +112,7 @@ export class UserController {
   }
 
   // Get specific team member profile
-  static async getMember(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getMember(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const id = req.params.id as string;
       const user = req.user!;
@@ -196,10 +201,31 @@ export class UserController {
   }
 
   // Self: Update own profile
-  static async updateOwnProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async updateOwnProfile(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const userId = req.user!.userId;
-      const { fullName, phone, department, jobTitle, timezone, avatarUrl, notificationPreferences, userCodePrefix } = req.body;
+      const { fullName, phone, department, jobTitle, timezone, avatarUrl, notificationPreferences, userCodePrefix, dateOfBirth, showBirthdayToTeam } = req.body;
+
+      // Validate dateOfBirth if provided (only for regular employees; omitted for admins)
+      let parsedDob: Date | null | undefined = undefined;
+      const isOperatorAdmin = req.user!.role === Role.ADMIN || !!req.user!.isSuperAdmin;
+
+      if (!isOperatorAdmin && dateOfBirth !== undefined) {
+        if (!dateOfBirth) {
+          parsedDob = null;
+        } else {
+          const d = new Date(dateOfBirth);
+          if (isNaN(d.getTime())) {
+            res.status(400).json({ success: false, error: { message: 'Date of Birth must be a valid date.' } });
+            return;
+          }
+          if (d > new Date()) {
+            res.status(400).json({ success: false, error: { message: 'Date of Birth cannot be in the future.' } });
+            return;
+          }
+          parsedDob = d;
+        }
+      }
 
       // Clean and validate phone if provided
       let cleanPhone: string | null | undefined = undefined;
@@ -306,6 +332,8 @@ export class UserController {
           notificationPreferences: notificationPreferences !== undefined ? notificationPreferences : undefined,
           ...(cleanedPrefix !== undefined && { userCodePrefix: cleanedPrefix }),
           ...(newAdminUserCode !== undefined && { userCode: newAdminUserCode }),
+          ...(parsedDob !== undefined && { dateOfBirth: parsedDob }),
+          ...(!isOperatorAdmin && showBirthdayToTeam !== undefined && { showBirthdayToTeam: Boolean(showBirthdayToTeam) }),
         },
         select: {
           id: true,
@@ -320,9 +348,11 @@ export class UserController {
           phone: true,
           avatarUrl: true,
           timezone: true,
+          dateOfBirth: true,
+          showBirthdayToTeam: true,
           notificationPreferences: true,
           updatedAt: true,
-        },
+        } as any,
       });
 
       // When Sub Admin changes prefix, cascade update managed team members and invitations
@@ -374,7 +404,7 @@ export class UserController {
   }
 
   // Admin: Update user account status (Activate / Deactivate / Suspend)
-  static async updateMemberStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async updateMemberStatus(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const id = req.params.id as string;
       const { status } = req.body;
@@ -459,7 +489,7 @@ export class UserController {
   }
 
   // Admin: Permanently delete a team member
-  static async deleteMember(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async deleteMember(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const id = req.params.id as string;
       const operator = req.user!;
@@ -599,7 +629,14 @@ export class UserController {
           data: { actorId: null },
         });
 
-        // 13. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
+        // 13. Clean up birthday notification logs
+        if ((tx as any).birthdayNotificationLog) {
+          await (tx as any).birthdayNotificationLog.deleteMany({
+            where: { OR: [{ employeeId: id }, { recipientId: id }] },
+          });
+        }
+
+        // 14. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
         await tx.user.delete({
           where: { id },
         });
@@ -628,7 +665,7 @@ export class UserController {
   }
 
   // List all available users for selectors and chat (Company-scoped)
-  static async listActiveMembersForSelect(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async listActiveMembersForSelect(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const user = req.user;
       const andConditions: any[] = [{ status: { not: AccountStatus.SUSPENDED } }];

@@ -92,6 +92,7 @@ enum NotificationType {
   LEAVE_REQUEST
   LEAVE_APPROVED
   LEAVE_REJECTED
+  BIRTHDAY
 }
 
 enum LeaveStatus {
@@ -147,6 +148,8 @@ model User {
   jobTitle                String?
   phone                   String?
   avatarUrl               String?
+  dateOfBirth             DateTime?      @db.Date
+  showBirthdayToTeam      Boolean        @default(true)
   timezone                String         @default("UTC")
   notificationPreferences Json?          @default("{\"emailNotifications\":true,\"taskUpdates\":true,\"chatMessages\":true}")
   isSuperAdmin            Boolean        @default(false)
@@ -182,6 +185,8 @@ model User {
   pushSubscriptions       PushSubscription[]
   calendarEvents          CalendarEvent[]
   leaveRequests           LeaveRequest[]
+  messageReactions        MessageReaction[]
+  deletedMessages         MessageDeletedForUser[]
 
   @@index([email])
   @@index([role])
@@ -409,21 +414,77 @@ model ConversationMembership {
 }
 
 model Message {
-  id             String       @id @default(uuid())
-  conversationId String
-  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  senderId       String
-  sender         User         @relation(fields: [senderId], references: [id], onDelete: Restrict)
-  content        String
-  attachmentUrl  String?
-  isSeen         Boolean      @default(false)
-  seenAt         DateTime?
-  createdAt      DateTime     @default(now())
+  id              String                  @id @default(uuid())
+  conversationId  String
+  conversation    Conversation            @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId        String
+  sender          User                    @relation(fields: [senderId], references: [id], onDelete: Restrict)
+  content         String
+  attachmentUrl   String?
+  isSeen          Boolean                 @default(false)
+  seenAt          DateTime?
+
+  // WhatsApp-style Reply feature
+  replyToId       String?
+  replyTo         Message?                @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies         Message[]               @relation("MessageReplies")
+
+  // WhatsApp-style Edit feature
+  isEdited        Boolean                 @default(false)
+  editedAt        DateTime?
+  editHistory     Json?
+
+  // WhatsApp-style Delete feature
+  isDeleted       Boolean                 @default(false)
+  deletedAt       DateTime?
+
+  // WhatsApp-style Pin feature
+  isPinned        Boolean                 @default(false)
+  pinnedAt        DateTime?
+  pinnedById      String?
+
+  // WhatsApp-style Forward feature
+  isForwarded     Boolean                 @default(false)
+
+  // Relations
+  reactions       MessageReaction[]
+  deletedForUsers MessageDeletedForUser[]
+
+  createdAt       DateTime                @default(now())
 
   @@index([conversationId])
   @@index([senderId])
   @@index([createdAt])
   @@index([isSeen])
+  @@index([replyToId])
+  @@index([isPinned])
+}
+
+model MessageReaction {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emoji     String
+  createdAt DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@index([messageId])
+  @@index([userId])
+}
+
+model MessageDeletedForUser {
+  id        String   @id @default(uuid())
+  messageId String
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([messageId, userId])
+  @@index([messageId])
+  @@index([userId])
 }
 
 model Notification {
@@ -604,3 +665,17 @@ model LeaveRequest {
   @@index([status])
   @@index([startDate])
 }
+
+model BirthdayNotificationLog {
+  id          String   @id @default(uuid())
+  employeeId  String
+  recipientId String
+  year        Int
+  notifiedAt  DateTime @default(now())
+
+  @@unique([employeeId, recipientId, year])
+  @@index([employeeId])
+  @@index([recipientId])
+  @@index([year])
+}
+

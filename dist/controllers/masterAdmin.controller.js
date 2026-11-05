@@ -837,6 +837,18 @@ class MasterAdminController {
                 });
                 return;
             }
+            let cleanPhone = null;
+            if (phone && phone.toString().trim()) {
+                const digits = phone.toString().trim().replace(/\D/g, '');
+                if (digits.length !== 10) {
+                    res.status(400).json({
+                        success: false,
+                        error: { message: 'Phone number must be exactly 10 digits.' },
+                    });
+                    return;
+                }
+                cleanPhone = digits;
+            }
             const normalizedEmail = email.toLowerCase().trim();
             const existingUser = await prisma_1.prisma.user.findFirst({
                 where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
@@ -873,7 +885,7 @@ class MasterAdminController {
                         isApproved: true,
                         status: client_1.AccountStatus.ACTIVE,
                         userCode: null,
-                        phone: phone?.trim() || null,
+                        phone: cleanPhone,
                         department: department?.trim() || 'Executive Leadership',
                         jobTitle: jobTitle?.trim() || 'Master Workspace Administrator',
                     },
@@ -1054,6 +1066,18 @@ class MasterAdminController {
                 });
                 return;
             }
+            let cleanPhone = null;
+            if (phone && phone.toString().trim()) {
+                const digits = phone.toString().trim().replace(/\D/g, '');
+                if (digits.length !== 10) {
+                    res.status(400).json({
+                        success: false,
+                        error: { message: 'Phone number must be exactly 10 digits.' },
+                    });
+                    return;
+                }
+                cleanPhone = digits;
+            }
             // Verify current Master Admin's identity and authority
             const currentUser = await prisma_1.prisma.user.findUnique({
                 where: { id: currentUserId },
@@ -1096,7 +1120,7 @@ class MasterAdminController {
                     isApproved: true,
                     status: client_1.AccountStatus.ACTIVE,
                     userCode: null,
-                    phone: phone?.trim() || null,
+                    phone: cleanPhone,
                     department: department?.trim() || 'Executive Leadership',
                     jobTitle: jobTitle?.trim() || 'Master Platform Administrator',
                 },

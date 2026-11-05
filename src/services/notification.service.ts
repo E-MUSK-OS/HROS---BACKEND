@@ -172,26 +172,10 @@ export class NotificationService {
         return null;
       }
 
-      // Master Admin guard: SuperAdmin should NEVER receive operational reports, tasks, announcements, or leaves
-      if (user.isSuperAdmin) {
-        const barredTypes: NotificationType[] = [
-          NotificationType.REPORT_SUBMITTED,
-          NotificationType.REPORT_APPROVED,
-          NotificationType.REPORT_REJECTED,
-          NotificationType.REPORT_CHANGES_REQUESTED,
-          NotificationType.TASK_ASSIGNED,
-          NotificationType.TASK_REASSIGNED,
-          NotificationType.TASK_STATUS_CHANGED,
-          NotificationType.DEADLINE_UPCOMING,
-          NotificationType.TASK_OVERDUE,
-          NotificationType.LEAVE_REQUEST,
-          NotificationType.LEAVE_APPROVED,
-          NotificationType.LEAVE_REJECTED,
-          NotificationType.ANNOUNCEMENT,
-        ];
-        if (barredTypes.includes(params.type)) {
-          return null;
-        }
+      // Master Admin guard: SuperAdmin should ONLY receive new registration request notifications
+      const isUserSuperAdmin = Boolean(user.isSuperAdmin || user.email === 'netutechno@gmail.com');
+      if (isUserSuperAdmin && params.type !== NotificationType.USER_REGISTRATION) {
+        return null;
       }
 
       const prefs = user.notificationPreferences as any;
@@ -220,27 +204,7 @@ export class NotificationService {
         where: {
           userId: params.userId,
           isRead: false,
-          ...(user.isSuperAdmin
-            ? {
-                type: {
-                  notIn: [
-                    NotificationType.ANNOUNCEMENT,
-                    NotificationType.LEAVE_REQUEST,
-                    NotificationType.LEAVE_APPROVED,
-                    NotificationType.LEAVE_REJECTED,
-                    NotificationType.REPORT_SUBMITTED,
-                    NotificationType.REPORT_APPROVED,
-                    NotificationType.REPORT_REJECTED,
-                    NotificationType.REPORT_CHANGES_REQUESTED,
-                    NotificationType.TASK_ASSIGNED,
-                    NotificationType.TASK_REASSIGNED,
-                    NotificationType.TASK_STATUS_CHANGED,
-                    NotificationType.DEADLINE_UPCOMING,
-                    NotificationType.TASK_OVERDUE,
-                  ],
-                },
-              }
-            : {}),
+          ...(isUserSuperAdmin ? { type: NotificationType.USER_REGISTRATION } : {}),
         },
       });
 
@@ -301,8 +265,13 @@ export class NotificationService {
    */
   static async notifyAdmins(params: Omit<CreateNotificationParams, 'userId'>, companyAdminId?: string) {
     const adminQuery: any = {
-      OR: [{ isSuperAdmin: true }, { role: 'ADMIN' }],
+      OR: [{ role: 'ADMIN', isSuperAdmin: false }],
     };
+
+    // Master Admin only receives USER_REGISTRATION requests
+    if (params.type === NotificationType.USER_REGISTRATION) {
+      adminQuery.OR.push({ isSuperAdmin: true });
+    }
 
     if (companyAdminId) {
       adminQuery.OR.push({ id: companyAdminId });

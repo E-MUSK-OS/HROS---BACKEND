@@ -27,6 +27,11 @@ const acceptInvitationSchema = z.object({
   department: z.string().optional(),
   jobTitle: z.string().optional(),
   timezone: z.string().optional(),
+  dateOfBirth: z.string().optional().refine((val) => {
+    if (!val) return true;
+    const d = new Date(val);
+    return !isNaN(d.getTime()) && d <= new Date();
+  }, 'Date of Birth must be a valid date and cannot be in the future'),
 });
 
 // Admin-only endpoints

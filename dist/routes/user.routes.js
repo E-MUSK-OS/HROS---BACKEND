@@ -9,13 +9,20 @@ const zod_1 = require("zod");
 const router = (0, express_1.Router)();
 const updateProfileSchema = zod_1.z.object({
     fullName: zod_1.z.string().min(2).optional(),
-    phone: zod_1.z.string().optional().nullable(),
+    phone: zod_1.z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(zod_1.z.literal('')),
     department: zod_1.z.string().optional().nullable(),
     jobTitle: zod_1.z.string().optional().nullable(),
     timezone: zod_1.z.string().optional(),
     avatarUrl: zod_1.z.string().optional().nullable(),
     notificationPreferences: zod_1.z.any().optional(),
     userCodePrefix: zod_1.z.string().optional().nullable(),
+    dateOfBirth: zod_1.z.string().optional().nullable().refine((val) => {
+        if (!val)
+            return true;
+        const d = new Date(val);
+        return !isNaN(d.getTime()) && d <= new Date();
+    }, 'Date of Birth must be a valid date and cannot be in the future'),
+    showBirthdayToTeam: zod_1.z.boolean().optional(),
 });
 const updateStatusSchema = zod_1.z.object({
     status: zod_1.z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED']),

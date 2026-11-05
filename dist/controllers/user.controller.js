@@ -191,7 +191,45 @@ class UserController {
     static async updateOwnProfile(req, res, next) {
         try {
             const userId = req.user.userId;
-            const { fullName, phone, department, jobTitle, timezone, avatarUrl, notificationPreferences, userCodePrefix } = req.body;
+            const { fullName, phone, department, jobTitle, timezone, avatarUrl, notificationPreferences, userCodePrefix, dateOfBirth, showBirthdayToTeam } = req.body;
+            // Validate dateOfBirth if provided (only for regular employees; omitted for admins)
+            let parsedDob = undefined;
+            const isOperatorAdmin = req.user.role === client_1.Role.ADMIN || !!req.user.isSuperAdmin;
+            if (!isOperatorAdmin && dateOfBirth !== undefined) {
+                if (!dateOfBirth) {
+                    parsedDob = null;
+                }
+                else {
+                    const d = new Date(dateOfBirth);
+                    if (isNaN(d.getTime())) {
+                        res.status(400).json({ success: false, error: { message: 'Date of Birth must be a valid date.' } });
+                        return;
+                    }
+                    if (d > new Date()) {
+                        res.status(400).json({ success: false, error: { message: 'Date of Birth cannot be in the future.' } });
+                        return;
+                    }
+                    parsedDob = d;
+                }
+            }
+            // Clean and validate phone if provided
+            let cleanPhone = undefined;
+            if (phone !== undefined) {
+                if (!phone || !phone.toString().trim()) {
+                    cleanPhone = null;
+                }
+                else {
+                    const digits = phone.toString().trim().replace(/\D/g, '');
+                    if (digits.length !== 10) {
+                        res.status(400).json({
+                            success: false,
+                            error: { message: 'Phone number must be exactly 10 digits.' },
+                        });
+                        return;
+                    }
+                    cleanPhone = digits;
+                }
+            }
             // Clean prefix if provided by an admin
             let cleanedPrefix = undefined;
             let newAdminUserCode = undefined;
@@ -262,7 +300,7 @@ class UserController {
                 where: { id: userId },
                 data: {
                     ...(fullName && { fullName: fullName.trim() }),
-                    phone: phone !== undefined ? phone : undefined,
+                    phone: cleanPhone !== undefined ? cleanPhone : undefined,
                     department: department !== undefined ? department : undefined,
                     jobTitle: jobTitle !== undefined ? jobTitle : undefined,
                     timezone: timezone !== undefined ? timezone : undefined,
@@ -270,6 +308,8 @@ class UserController {
                     notificationPreferences: notificationPreferences !== undefined ? notificationPreferences : undefined,
                     ...(cleanedPrefix !== undefined && { userCodePrefix: cleanedPrefix }),
                     ...(newAdminUserCode !== undefined && { userCode: newAdminUserCode }),
+                    ...(parsedDob !== undefined && { dateOfBirth: parsedDob }),
+                    ...(!isOperatorAdmin && showBirthdayToTeam !== undefined && { showBirthdayToTeam: Boolean(showBirthdayToTeam) }),
                 },
                 select: {
                     id: true,
@@ -284,6 +324,8 @@ class UserController {
                     phone: true,
                     avatarUrl: true,
                     timezone: true,
+                    dateOfBirth: true,
+                    showBirthdayToTeam: true,
                     notificationPreferences: true,
                     updatedAt: true,
                 },
@@ -529,7 +571,11 @@ class UserController {
                     where: { actorId: id },
                     data: { actorId: null },
                 });
-                // 13. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
+                // 13. Clean up birthday notification logs
+                await tx.birthdayNotificationLog.deleteMany({
+                    where: { OR: [{ employeeId: id }, { recipientId: id }] },
+                });
+                // 14. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
                 await tx.user.delete({
                     where: { id },
                 });

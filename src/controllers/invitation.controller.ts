@@ -4,9 +4,10 @@ import { AuthService } from '../services/auth.service';
 import { EmailService } from '../services/email.service';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
+import { NotificationService } from '../services/notification.service';
 import { config } from '../config';
 import { UserCodeService } from '../services/userCode.service';
-import { InvitationStatus, Role, AccountStatus } from '@prisma/client';
+import { InvitationStatus, Role, AccountStatus, NotificationType } from '@prisma/client';
 
 export class InvitationController {
   // Admin: Get next sequential User Code preview (e.g. KAPIL-02)
@@ -489,6 +490,11 @@ export class InvitationController {
         return;
       }
 
+      const existingUserWithEmail = await prisma.user.findFirst({
+        where: { email: { equals: invitation.email.toLowerCase().trim(), mode: 'insensitive' } },
+        select: { dateOfBirth: true },
+      });
+
       // Safe return - does not expose token hashes
       res.json({
         success: true,
@@ -499,6 +505,9 @@ export class InvitationController {
           jobTitle: invitation.jobTitle,
           inviterName: invitation.invitedBy?.fullName || 'Workspace Admin',
           workspaceName: 'HROS',
+          existingDateOfBirth: existingUserWithEmail?.dateOfBirth
+            ? existingUserWithEmail.dateOfBirth.toISOString().split('T')[0]
+            : null,
         },
       });
     } catch (error) {
@@ -509,7 +518,7 @@ export class InvitationController {
   // Public: Complete registration and accept invitation
   static async acceptInvitation(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { token, fullName, password, phone, department, jobTitle, timezone } = req.body;
+      const { token, fullName, password, phone, department, jobTitle, timezone, dateOfBirth } = req.body;
 
       if (!token || !fullName || !password) {
         res.status(400).json({
@@ -537,6 +546,42 @@ export class InvitationController {
         res.status(400).json({
           success: false,
           error: { message: 'Invitation has expired.' },
+        });
+        return;
+      }
+
+      let effectiveDob = dateOfBirth;
+      if (!effectiveDob) {
+        const existingUserWithEmail = await prisma.user.findFirst({
+          where: { email: { equals: invitation.email.toLowerCase().trim(), mode: 'insensitive' } },
+          select: { dateOfBirth: true },
+        });
+        if (existingUserWithEmail?.dateOfBirth) {
+          effectiveDob = existingUserWithEmail.dateOfBirth.toISOString().split('T')[0];
+        }
+      }
+
+      if (!effectiveDob) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Date of Birth is required before completing onboarding.' },
+        });
+        return;
+      }
+
+      const parsedDob = new Date(effectiveDob);
+      if (isNaN(parsedDob.getTime())) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Date of Birth must be a valid date.' },
+        });
+        return;
+      }
+
+      if (parsedDob > new Date()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Date of Birth cannot be in the future.' },
         });
         return;
       }
@@ -587,6 +632,8 @@ export class InvitationController {
             department: department || invitation.department || null,
             jobTitle: jobTitle || invitation.jobTitle || null,
             timezone: timezone || 'UTC',
+            dateOfBirth: parsedDob,
+            showBirthdayToTeam: true,
             adminId: invitation.invitedById,
           },
         }),
@@ -625,6 +672,18 @@ export class InvitationController {
 
       // Real-time WebSocket emission to company workspace & Master Admin
       SocketService.notifyCompany(invitation.invitedById, 'team:member_joined', newUser);
+
+      // In-App Notification and Web Push to inviting company admin
+      NotificationService.create({
+        userId: invitation.invitedById,
+        actorId: newUser.id,
+        title: 'Team Member Joined',
+        message: `${newUser.fullName} accepted their invitation and joined your workspace (${newUser.userCode}).`,
+        type: NotificationType.USER_REGISTRATION,
+        link: '/team',
+      }).catch((notifErr) => {
+        console.warn('[Invitation] Failed to dispatch admin notification:', notifErr);
+      });
 
       res.status(201).json({
         success: true,

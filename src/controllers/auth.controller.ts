@@ -463,6 +463,8 @@ export class AuthController {
             department: user.department,
             jobTitle: user.jobTitle,
             avatarUrl: user.avatarUrl,
+            dateOfBirth: user.dateOfBirth,
+            showBirthdayToTeam: user.showBirthdayToTeam,
           },
           token,
         },
@@ -509,6 +511,9 @@ export class AuthController {
           timezone: true,
           notificationPreferences: true,
           isSuperAdmin: true,
+          adminId: true,
+          dateOfBirth: true,
+          showBirthdayToTeam: true,
           createdAt: true,
         },
       });

@@ -16,6 +16,12 @@ const updateProfileSchema = z.object({
   avatarUrl: z.string().optional().nullable(),
   notificationPreferences: z.any().optional(),
   userCodePrefix: z.string().optional().nullable(),
+  dateOfBirth: z.string().optional().nullable().refine((val) => {
+    if (!val) return true;
+    const d = new Date(val);
+    return !isNaN(d.getTime()) && d <= new Date();
+  }, 'Date of Birth must be a valid date and cannot be in the future'),
+  showBirthdayToTeam: z.boolean().optional(),
 });
 
 const updateStatusSchema = z.object({

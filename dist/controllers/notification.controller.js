@@ -16,6 +16,15 @@ class NotificationController {
                     client_1.NotificationType.LEAVE_REQUEST,
                     client_1.NotificationType.LEAVE_APPROVED,
                     client_1.NotificationType.LEAVE_REJECTED,
+                    client_1.NotificationType.REPORT_SUBMITTED,
+                    client_1.NotificationType.REPORT_APPROVED,
+                    client_1.NotificationType.REPORT_REJECTED,
+                    client_1.NotificationType.REPORT_CHANGES_REQUESTED,
+                    client_1.NotificationType.TASK_ASSIGNED,
+                    client_1.NotificationType.TASK_REASSIGNED,
+                    client_1.NotificationType.TASK_STATUS_CHANGED,
+                    client_1.NotificationType.DEADLINE_UPCOMING,
+                    client_1.NotificationType.TASK_OVERDUE,
                 ],
             };
         }
@@ -43,9 +52,9 @@ class NotificationController {
                     { message: { contains: search, mode: 'insensitive' } },
                 ];
             }
-            // Master Admin specific: exclude and purge announcement and leave notifications
+            // Master Admin specific: exclude and purge operational report, task, announcement and leave notifications
             if (isSuperAdmin) {
-                // Delete any historical or stray announcement or leave notifications for Master Admin
+                // Delete any historical or stray report, task, announcement or leave notifications for Master Admin
                 await prisma_1.prisma.notification.deleteMany({
                     where: {
                         userId,
@@ -55,6 +64,15 @@ class NotificationController {
                                 client_1.NotificationType.LEAVE_REQUEST,
                                 client_1.NotificationType.LEAVE_APPROVED,
                                 client_1.NotificationType.LEAVE_REJECTED,
+                                client_1.NotificationType.REPORT_SUBMITTED,
+                                client_1.NotificationType.REPORT_APPROVED,
+                                client_1.NotificationType.REPORT_REJECTED,
+                                client_1.NotificationType.REPORT_CHANGES_REQUESTED,
+                                client_1.NotificationType.TASK_ASSIGNED,
+                                client_1.NotificationType.TASK_REASSIGNED,
+                                client_1.NotificationType.TASK_STATUS_CHANGED,
+                                client_1.NotificationType.DEADLINE_UPCOMING,
+                                client_1.NotificationType.TASK_OVERDUE,
                             ],
                         },
                     },
@@ -67,6 +85,15 @@ class NotificationController {
                             client_1.NotificationType.LEAVE_REQUEST,
                             client_1.NotificationType.LEAVE_APPROVED,
                             client_1.NotificationType.LEAVE_REJECTED,
+                            client_1.NotificationType.REPORT_SUBMITTED,
+                            client_1.NotificationType.REPORT_APPROVED,
+                            client_1.NotificationType.REPORT_REJECTED,
+                            client_1.NotificationType.REPORT_CHANGES_REQUESTED,
+                            client_1.NotificationType.TASK_ASSIGNED,
+                            client_1.NotificationType.TASK_REASSIGNED,
+                            client_1.NotificationType.TASK_STATUS_CHANGED,
+                            client_1.NotificationType.DEADLINE_UPCOMING,
+                            client_1.NotificationType.TASK_OVERDUE,
                         ],
                     };
                 }

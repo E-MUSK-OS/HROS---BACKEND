@@ -174,6 +174,18 @@ class AuthController {
             // All user registrations require Master Admin authorization before they can log in
             const requestedRole = role === 'ADMIN' ? client_1.Role.ADMIN : client_1.Role.USER;
             const rawToken = auth_service_1.AuthService.generateSecureRandomToken();
+            let cleanPhone = null;
+            if (phone && phone.toString().trim()) {
+                const digits = phone.toString().trim().replace(/\D/g, '');
+                if (digits.length !== 10) {
+                    res.status(400).json({
+                        success: false,
+                        error: { message: 'Phone number must be exactly 10 digits.' },
+                    });
+                    return;
+                }
+                cleanPhone = digits;
+            }
             const user = await prisma_1.prisma.user.create({
                 data: {
                     fullName: fullName.trim(),
@@ -186,7 +198,7 @@ class AuthController {
                     userCode: null,
                     userCodePrefix: null,
                     approvalToken: rawToken,
-                    phone: phone?.trim() || null,
+                    phone: cleanPhone,
                     department: department?.trim() || 'General Operations',
                     jobTitle: jobTitle?.trim() || (requestedRole === client_1.Role.ADMIN ? 'Administrator' : 'Team Member'),
                 },
@@ -399,6 +411,8 @@ class AuthController {
                         department: user.department,
                         jobTitle: user.jobTitle,
                         avatarUrl: user.avatarUrl,
+                        dateOfBirth: user.dateOfBirth,
+                        showBirthdayToTeam: user.showBirthdayToTeam,
                     },
                     token,
                 },
@@ -443,6 +457,9 @@ class AuthController {
                     timezone: true,
                     notificationPreferences: true,
                     isSuperAdmin: true,
+                    adminId: true,
+                    dateOfBirth: true,
+                    showBirthdayToTeam: true,
                     createdAt: true,
                 },
             });

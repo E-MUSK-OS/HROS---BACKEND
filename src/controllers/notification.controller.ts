@@ -9,23 +9,7 @@ export class NotificationController {
   private static getUnreadWhere(userId: string, isSuperAdmin: boolean): any {
     const where: any = { userId, isRead: false };
     if (isSuperAdmin) {
-      where.type = {
-        notIn: [
-          NotificationType.ANNOUNCEMENT,
-          NotificationType.LEAVE_REQUEST,
-          NotificationType.LEAVE_APPROVED,
-          NotificationType.LEAVE_REJECTED,
-          NotificationType.REPORT_SUBMITTED,
-          NotificationType.REPORT_APPROVED,
-          NotificationType.REPORT_REJECTED,
-          NotificationType.REPORT_CHANGES_REQUESTED,
-          NotificationType.TASK_ASSIGNED,
-          NotificationType.TASK_REASSIGNED,
-          NotificationType.TASK_STATUS_CHANGED,
-          NotificationType.DEADLINE_UPCOMING,
-          NotificationType.TASK_OVERDUE,
-        ],
-      };
+      where.type = NotificationType.USER_REGISTRATION;
     }
     return where;
   }
@@ -53,52 +37,18 @@ export class NotificationController {
         ];
       }
 
-      // Master Admin specific: exclude and purge operational report, task, announcement and leave notifications
+      // Master Admin specific: strictly allow ONLY new registration request notifications and purge all others
       if (isSuperAdmin) {
-        // Delete any historical or stray report, task, announcement or leave notifications for Master Admin
+        // Delete all non-USER_REGISTRATION notifications for Master Admin
         await prisma.notification.deleteMany({
           where: {
             userId,
-            type: {
-              in: [
-                NotificationType.ANNOUNCEMENT,
-                NotificationType.LEAVE_REQUEST,
-                NotificationType.LEAVE_APPROVED,
-                NotificationType.LEAVE_REJECTED,
-                NotificationType.REPORT_SUBMITTED,
-                NotificationType.REPORT_APPROVED,
-                NotificationType.REPORT_REJECTED,
-                NotificationType.REPORT_CHANGES_REQUESTED,
-                NotificationType.TASK_ASSIGNED,
-                NotificationType.TASK_REASSIGNED,
-                NotificationType.TASK_STATUS_CHANGED,
-                NotificationType.DEADLINE_UPCOMING,
-                NotificationType.TASK_OVERDUE,
-              ],
-            },
+            type: { not: NotificationType.USER_REGISTRATION },
           },
         }).catch(() => {});
 
-        // Exclude them from query results
-        if (!where.type) {
-          where.type = {
-            notIn: [
-              NotificationType.ANNOUNCEMENT,
-              NotificationType.LEAVE_REQUEST,
-              NotificationType.LEAVE_APPROVED,
-              NotificationType.LEAVE_REJECTED,
-              NotificationType.REPORT_SUBMITTED,
-              NotificationType.REPORT_APPROVED,
-              NotificationType.REPORT_REJECTED,
-              NotificationType.REPORT_CHANGES_REQUESTED,
-              NotificationType.TASK_ASSIGNED,
-              NotificationType.TASK_REASSIGNED,
-              NotificationType.TASK_STATUS_CHANGED,
-              NotificationType.DEADLINE_UPCOMING,
-              NotificationType.TASK_OVERDUE,
-            ],
-          };
-        }
+        // Exclusively query USER_REGISTRATION
+        where.type = NotificationType.USER_REGISTRATION;
       }
 
       // Automatically clean up any seen or read CHAT_MESSAGE notifications for this user

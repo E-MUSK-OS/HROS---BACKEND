@@ -21,10 +21,16 @@ const acceptInvitationSchema = zod_1.z.object({
     token: zod_1.z.string().min(10),
     fullName: zod_1.z.string().min(2),
     password: zod_1.z.string().min(8),
-    phone: zod_1.z.string().optional(),
+    phone: zod_1.z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(zod_1.z.literal('')),
     department: zod_1.z.string().optional(),
     jobTitle: zod_1.z.string().optional(),
     timezone: zod_1.z.string().optional(),
+    dateOfBirth: zod_1.z.string().optional().refine((val) => {
+        if (!val)
+            return true;
+        const d = new Date(val);
+        return !isNaN(d.getTime()) && d <= new Date();
+    }, 'Date of Birth must be a valid date and cannot be in the future'),
 });
 // Admin-only endpoints
 router.post('/', auth_middleware_1.requireAuth, role_middleware_1.requireAdmin, rateLimiter_middleware_1.invitationLimiter, (0, validation_middleware_1.validateRequest)({ body: createInvitationSchema }), invitation_controller_1.InvitationController.createInvitation);

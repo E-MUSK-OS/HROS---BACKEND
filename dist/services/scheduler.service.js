@@ -22,11 +22,14 @@ class SchedulerService {
         node_cron_1.default.schedule('* * * * *', async () => {
             await this.checkDueReminders();
         });
-        // Every hour: Check upcoming deadlines & expire pending invitations
+        // Every hour: Check upcoming deadlines, expire pending invitations, and evaluate daily birthdays
         node_cron_1.default.schedule('0 * * * *', async () => {
             await this.checkUpcomingDeadlines();
             await this.cleanExpiredInvitations();
+            await this.checkDailyBirthdays();
         });
+        // Run initial birthday check upon startup
+        this.checkDailyBirthdays().catch((e) => console.error('[SchedulerService] Startup birthday check error:', e));
         // Auto Keep-Alive for cloud deployments (prevents Render free tier cold-start spin-down)
         const targetUrl = process.env.RENDER_EXTERNAL_URL || config_1.config.backendUrl;
         if (targetUrl && (targetUrl.startsWith('https://') || targetUrl.includes('onrender.com'))) {
@@ -246,6 +249,161 @@ class SchedulerService {
         }
         catch (err) {
             console.error('[SchedulerService] Error in checkDueReminders:', err.message);
+        }
+    }
+    /**
+     * Daily Automatic Birthday Detection and Notification System
+     * - Evaluates each active employee's dateOfBirth according to their workspace/user timezone
+     * - Deduplicates per employee, per recipient, per calendar year using database uniqueness
+     * - Dispatches in-app, push, and real-time Socket.IO alerts to authorized company admin(s)
+     */
+    static async checkDailyBirthdays() {
+        try {
+            // Find all active users who have entered a date of birth
+            const activeUsersWithDob = await prisma_1.prisma.user.findMany({
+                where: {
+                    status: 'ACTIVE',
+                    isDeleted: false,
+                    dateOfBirth: { not: null },
+                },
+                select: {
+                    id: true,
+                    fullName: true,
+                    avatarUrl: true,
+                    role: true,
+                    adminId: true,
+                    timezone: true,
+                    dateOfBirth: true,
+                    department: true,
+                    jobTitle: true,
+                },
+            });
+            if (!activeUsersWithDob.length)
+                return;
+            // Cache master admin IDs for optional governance alerts
+            const masterAdmins = await prisma_1.prisma.user.findMany({
+                where: { isSuperAdmin: true, status: 'ACTIVE' },
+                select: { id: true, notificationPreferences: true },
+            });
+            for (const employee of activeUsersWithDob) {
+                if (!employee.dateOfBirth)
+                    continue;
+                // Resolve current day and month in employee's configured timezone
+                const tz = employee.timezone || 'UTC';
+                let localMonth;
+                let localDay;
+                let localYear;
+                try {
+                    const formatter = new Intl.DateTimeFormat('en-US', {
+                        timeZone: tz,
+                        year: 'numeric',
+                        month: 'numeric',
+                        day: 'numeric',
+                    });
+                    const parts = formatter.formatToParts(new Date());
+                    localMonth = parseInt(parts.find((p) => p.type === 'month').value, 10);
+                    localDay = parseInt(parts.find((p) => p.type === 'day').value, 10);
+                    localYear = parseInt(parts.find((p) => p.type === 'year').value, 10);
+                }
+                catch {
+                    const now = new Date();
+                    localMonth = now.getUTCMonth() + 1;
+                    localDay = now.getUTCDate();
+                    localYear = now.getUTCFullYear();
+                }
+                // Parse user's birth month and day (stored as UTC / Date)
+                const dobDate = new Date(employee.dateOfBirth);
+                const birthMonth = dobDate.getUTCMonth() + 1;
+                const birthDay = dobDate.getUTCDate();
+                // Check if today matches the employee's birthday
+                if (birthMonth !== localMonth || birthDay !== localDay) {
+                    continue;
+                }
+                // Determine authorized recipients:
+                // 1. Company Admin(s) for this employee
+                const recipientIds = new Set();
+                if (employee.adminId) {
+                    recipientIds.add(employee.adminId);
+                    // If there are other co-admins in the same company
+                    const coAdmins = await prisma_1.prisma.user.findMany({
+                        where: {
+                            role: 'ADMIN',
+                            status: 'ACTIVE',
+                            OR: [{ id: employee.adminId }, { adminId: employee.adminId }],
+                        },
+                        select: { id: true },
+                    });
+                    coAdmins.forEach((a) => recipientIds.add(a.id));
+                }
+                else if (employee.role === 'ADMIN') {
+                    // Employee is the company admin: notify master admins
+                    masterAdmins.forEach((ma) => recipientIds.add(ma.id));
+                }
+                // Exclude the employee themselves from recipient list (admin shouldn't get notified of themselves)
+                recipientIds.delete(employee.id);
+                if (recipientIds.size === 0)
+                    continue;
+                const formattedDate = new Intl.DateTimeFormat('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                }).format(dobDate);
+                for (const recipientId of Array.from(recipientIds)) {
+                    try {
+                        // Deduplication check: Has this recipient been notified for this employee this calendar year?
+                        const existingLog = await prisma_1.prisma.birthdayNotificationLog.findUnique({
+                            where: {
+                                employeeId_recipientId_year: {
+                                    employeeId: employee.id,
+                                    recipientId,
+                                    year: localYear,
+                                },
+                            },
+                        });
+                        if (existingLog)
+                            continue; // Already notified!
+                        // Log deduplication record first
+                        await prisma_1.prisma.birthdayNotificationLog.create({
+                            data: {
+                                employeeId: employee.id,
+                                recipientId,
+                                year: localYear,
+                            },
+                        });
+                        // Create and dispatch notification
+                        await notification_service_1.NotificationService.create({
+                            userId: recipientId,
+                            actorId: employee.id,
+                            title: 'Birthday Celebration! 🎂',
+                            message: `Today is ${employee.fullName}'s birthday! Wish them a happy birthday.`,
+                            type: client_1.NotificationType.BIRTHDAY,
+                            link: '/dashboard',
+                            priority: 'NORMAL',
+                            metadata: {
+                                employeeId: employee.id,
+                                employeeName: employee.fullName,
+                                birthdayFormatted: formattedDate,
+                                avatarUrl: employee.avatarUrl,
+                            },
+                        });
+                        console.log(`[SchedulerService] Birthday notification sent: ${employee.fullName} -> Recipient ${recipientId} (${localYear})`);
+                    }
+                    catch (err) {
+                        // Safe handling if already logged by another concurrent process
+                        console.warn(`[SchedulerService] Birthday notification deduplication skip or error:`, err?.message);
+                    }
+                }
+                // Live real-time socket event so active dashboards update immediately
+                const companyAdminId = employee.adminId || (employee.role === 'ADMIN' ? employee.id : null);
+                socket_service_1.SocketService.notifyCompany(companyAdminId, 'birthday:today', {
+                    employeeId: employee.id,
+                    fullName: employee.fullName,
+                    avatarUrl: employee.avatarUrl,
+                    birthdayFormatted: formattedDate,
+                });
+            }
+        }
+        catch (err) {
+            console.error('[SchedulerService] Error in checkDailyBirthdays:', err?.message);
         }
     }
 }

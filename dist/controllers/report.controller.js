@@ -183,13 +183,34 @@ class ReportController {
                     },
                 }),
             ]);
-            // Notify Workspace Admin (if submitter is not the admin)
-            const admin = await prisma_1.prisma.user.findFirst({
-                where: { role: client_1.Role.ADMIN },
+            // Notify Workspace Company Admin (if submitter is not the admin; NEVER notify Master Admin)
+            const submitterUser = await prisma_1.prisma.user.findUnique({
+                where: { id: user.userId },
+                select: { adminId: true },
             });
-            if (admin && admin.id !== user.userId) {
+            let targetAdminId = submitterUser?.adminId;
+            if (!targetAdminId && task.creatorId) {
+                const creator = await prisma_1.prisma.user.findUnique({
+                    where: { id: task.creatorId },
+                    select: { id: true, role: true, isSuperAdmin: true },
+                });
+                if (creator && creator.role === client_1.Role.ADMIN && !creator.isSuperAdmin) {
+                    targetAdminId = creator.id;
+                }
+            }
+            if (!targetAdminId) {
+                const workspaceAdmin = await prisma_1.prisma.user.findFirst({
+                    where: {
+                        role: client_1.Role.ADMIN,
+                        isSuperAdmin: false,
+                        isDeleted: false,
+                    },
+                });
+                targetAdminId = workspaceAdmin?.id;
+            }
+            if (targetAdminId && targetAdminId !== user.userId) {
                 await notification_service_1.NotificationService.create({
-                    userId: admin.id,
+                    userId: targetAdminId,
                     actorId: user.userId,
                     title: 'Report Submitted For Review',
                     message: `${user.fullName} submitted report "${report.title}" for task "${task.title}".`,

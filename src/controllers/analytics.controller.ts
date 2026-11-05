@@ -140,6 +140,13 @@ export class AnalyticsController {
       const highPriority = priorityMap[TaskPriority.HIGH] || 0;
       const urgentPriority = priorityMap[TaskPriority.URGENT] || 0;
 
+      const birthdays = await AnalyticsController.getWorkspaceBirthdays({
+        adminId: isSuper ? undefined : adminId,
+        isSuperAdmin: isSuper,
+        currentUserId: user.userId,
+        isCurrentUserAdmin: true,
+      });
+
       res.json({
         success: true,
         data: {
@@ -174,6 +181,7 @@ export class AnalyticsController {
             avatar: m.avatarUrl,
             taskCount: m._count.assignedTasks,
           })),
+          birthdays,
         },
       });
     } catch (error) {
@@ -254,6 +262,19 @@ export class AnalyticsController {
         }),
       ]);
 
+      // Resolve user workspace boundary for isolation
+      const currentUserRecord = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { adminId: true, role: true },
+      });
+
+      const birthdays = await AnalyticsController.getWorkspaceBirthdays({
+        adminId: currentUserRecord?.adminId || null,
+        isSuperAdmin: false,
+        currentUserId: userId,
+        isCurrentUserAdmin: false,
+      });
+
       res.json({
         success: true,
         data: {
@@ -268,10 +289,142 @@ export class AnalyticsController {
           },
           upcomingTasks: assignedTasksList,
           recentAnnouncements,
+          birthdays,
         },
       });
     } catch (error) {
       next(error);
     }
+  }
+
+  /**
+   * Workspace Birthday Query and Categorization Helper
+   * - Enforces strict multi-tenant workspace isolation
+   * - Respects privacy setting `showBirthdayToTeam`
+   * - Masks birth year completely (only day and month formatted)
+   */
+  static async getWorkspaceBirthdays(scope: {
+    adminId?: string | null;
+    isSuperAdmin?: boolean;
+    currentUserId: string;
+    isCurrentUserAdmin: boolean;
+  }) {
+    const { adminId, isSuperAdmin, currentUserId, isCurrentUserAdmin } = scope;
+
+    let whereFilter: any = {
+      status: AccountStatus.ACTIVE,
+      isDeleted: false,
+      dateOfBirth: { not: null },
+    };
+
+    if (!isSuperAdmin) {
+      if (adminId) {
+        // Scope strictly to this workspace company
+        whereFilter.OR = [{ adminId }, { id: adminId }];
+      } else {
+        whereFilter.id = currentUserId;
+      }
+    }
+
+    const candidateUsers = await prisma.user.findMany({
+      where: whereFilter,
+      select: {
+        id: true,
+        fullName: true,
+        avatarUrl: true,
+        department: true,
+        jobTitle: true,
+        dateOfBirth: true,
+        showBirthdayToTeam: true,
+        timezone: true,
+      },
+    });
+
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth();
+    const currentDay = now.getDate();
+    const todayMidnight = new Date(currentYear, currentMonth, currentDay).getTime();
+
+    const todayBirthdays: Array<{
+      id: string;
+      fullName: string;
+      avatarUrl: string | null;
+      department: string | null;
+      jobTitle: string | null;
+      birthdayFormatted: string;
+      isToday: boolean;
+    }> = [];
+
+    const upcomingBirthdays: Array<{
+      id: string;
+      fullName: string;
+      avatarUrl: string | null;
+      department: string | null;
+      jobTitle: string | null;
+      birthdayFormatted: string;
+      daysRemaining: number;
+      relativeLabel: string;
+    }> = [];
+
+    for (const u of candidateUsers) {
+      if (!u.dateOfBirth) continue;
+
+      // Privacy check: If user opted out of showing birthday to team,
+      // only company admins or the user themselves may view it.
+      if (!u.showBirthdayToTeam && !isCurrentUserAdmin && !isSuperAdmin && u.id !== currentUserId) {
+        continue;
+      }
+
+      const dob = new Date(u.dateOfBirth);
+      const bMonth = dob.getUTCMonth();
+      const bDay = dob.getUTCDate();
+
+      // Formatted date without year (e.g. "Nov 5")
+      const birthdayFormatted = new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        day: 'numeric',
+      }).format(new Date(2000, bMonth, bDay));
+
+      // Calculate next birthday occurrence in local calendar
+      let targetBirthdayThisYear = new Date(currentYear, bMonth, bDay);
+      if (targetBirthdayThisYear.getTime() < todayMidnight) {
+        targetBirthdayThisYear = new Date(currentYear + 1, bMonth, bDay);
+      }
+
+      const diffMs = targetBirthdayThisYear.getTime() - todayMidnight;
+      const daysRemaining = Math.round(diffMs / (1000 * 60 * 60 * 24));
+
+      if (daysRemaining === 0) {
+        todayBirthdays.push({
+          id: u.id,
+          fullName: u.fullName,
+          avatarUrl: u.avatarUrl,
+          department: u.department,
+          jobTitle: u.jobTitle,
+          birthdayFormatted,
+          isToday: true,
+        });
+      } else if (daysRemaining >= 1 && daysRemaining <= 7) {
+        upcomingBirthdays.push({
+          id: u.id,
+          fullName: u.fullName,
+          avatarUrl: u.avatarUrl,
+          department: u.department,
+          jobTitle: u.jobTitle,
+          birthdayFormatted,
+          daysRemaining,
+          relativeLabel: daysRemaining === 1 ? 'Tomorrow' : `In ${daysRemaining} days`,
+        });
+      }
+    }
+
+    // Sort upcoming by days remaining ascending
+    upcomingBirthdays.sort((a, b) => a.daysRemaining - b.daysRemaining);
+
+    return {
+      today: todayBirthdays,
+      upcoming: upcomingBirthdays,
+    };
   }
 }

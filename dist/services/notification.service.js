@@ -127,12 +127,34 @@ class NotificationService {
                     id: true,
                     email: true,
                     fullName: true,
+                    isSuperAdmin: true,
                     notificationPreferences: true,
                 },
             });
             if (!user) {
                 console.warn(`[NotificationService] Target user ${params.userId} not found.`);
                 return null;
+            }
+            // Master Admin guard: SuperAdmin should NEVER receive operational reports, tasks, announcements, or leaves
+            if (user.isSuperAdmin) {
+                const barredTypes = [
+                    client_1.NotificationType.REPORT_SUBMITTED,
+                    client_1.NotificationType.REPORT_APPROVED,
+                    client_1.NotificationType.REPORT_REJECTED,
+                    client_1.NotificationType.REPORT_CHANGES_REQUESTED,
+                    client_1.NotificationType.TASK_ASSIGNED,
+                    client_1.NotificationType.TASK_REASSIGNED,
+                    client_1.NotificationType.TASK_STATUS_CHANGED,
+                    client_1.NotificationType.DEADLINE_UPCOMING,
+                    client_1.NotificationType.TASK_OVERDUE,
+                    client_1.NotificationType.LEAVE_REQUEST,
+                    client_1.NotificationType.LEAVE_APPROVED,
+                    client_1.NotificationType.LEAVE_REJECTED,
+                    client_1.NotificationType.ANNOUNCEMENT,
+                ];
+                if (barredTypes.includes(params.type)) {
+                    return null;
+                }
             }
             const prefs = user.notificationPreferences;
             const isAllowed = this.shouldNotify(params.type, prefs);
@@ -154,7 +176,31 @@ class NotificationService {
             });
             // 2. Fetch updated unread count
             const unreadCount = await prisma_1.prisma.notification.count({
-                where: { userId: params.userId, isRead: false },
+                where: {
+                    userId: params.userId,
+                    isRead: false,
+                    ...(user.isSuperAdmin
+                        ? {
+                            type: {
+                                notIn: [
+                                    client_1.NotificationType.ANNOUNCEMENT,
+                                    client_1.NotificationType.LEAVE_REQUEST,
+                                    client_1.NotificationType.LEAVE_APPROVED,
+                                    client_1.NotificationType.LEAVE_REJECTED,
+                                    client_1.NotificationType.REPORT_SUBMITTED,
+                                    client_1.NotificationType.REPORT_APPROVED,
+                                    client_1.NotificationType.REPORT_REJECTED,
+                                    client_1.NotificationType.REPORT_CHANGES_REQUESTED,
+                                    client_1.NotificationType.TASK_ASSIGNED,
+                                    client_1.NotificationType.TASK_REASSIGNED,
+                                    client_1.NotificationType.TASK_STATUS_CHANGED,
+                                    client_1.NotificationType.DEADLINE_UPCOMING,
+                                    client_1.NotificationType.TASK_OVERDUE,
+                                ],
+                            },
+                        }
+                        : {}),
+                },
             });
             // 3. Emit real-time WebSocket events to user's private channel
             socket_service_1.SocketService.notifyUser(params.userId, 'notification', {
@@ -170,10 +216,19 @@ class NotificationService {
                     body: params.message,
                     url: params.link || '/notifications',
                     priority: params.priority,
-                    tag: `hros-${params.type.toLowerCase()}`,
+                    tag: params.type === client_1.NotificationType.CHAT_MESSAGE && params.metadata?.conversationId
+                        ? `chat-${params.metadata.conversationId}`
+                        : `hros-${params.type.toLowerCase()}`,
                     data: {
                         notificationId: notification.id,
                         type: params.type,
+                        conversationId: params.metadata?.conversationId,
+                        messageId: params.metadata?.messageId,
+                        senderName: params.metadata?.senderName,
+                        senderAvatarUrl: params.metadata?.senderAvatarUrl,
+                        apiBaseUrl: `${config_1.config.backendUrl.replace(/\/+$/, '')}/api/v1`,
+                        url: params.link || (params.metadata?.conversationId ? `/chat?c=${params.metadata.conversationId}` : '/notifications'),
+                        ...params.metadata,
                     },
                 }).catch((err) => {
                     console.warn('[NotificationService Push Error]:', err.message);
