@@ -31,6 +31,22 @@ export class InvitationController {
       const { email, department, jobTitle, userCode: customUserCode } = req.body;
       const normalizedEmail = email.toLowerCase().trim();
 
+      // Validate required fields
+      if (!department || !department.trim()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Department is required when sending an invitation.' },
+        });
+        return;
+      }
+      if (!jobTitle || !jobTitle.trim()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Job Title is required when sending an invitation.' },
+        });
+        return;
+      }
+
       // Check if user already exists with this email (case-insensitive)
       const existingUser = await prisma.user.findFirst({
         where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
