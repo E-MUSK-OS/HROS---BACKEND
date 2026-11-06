@@ -618,18 +618,23 @@ export class InvitationController {
 
       const passwordHash = await AuthService.hashPassword(password);
 
-      let cleanPhone: string | null = null;
-      if (phone && phone.toString().trim()) {
-        const digits = phone.toString().trim().replace(/\D/g, '');
-        if (digits.length !== 10) {
-          res.status(400).json({
-            success: false,
-            error: { message: 'Phone number must be exactly 10 digits.' },
-          });
-          return;
-        }
-        cleanPhone = digits;
+      if (!phone || !phone.toString().trim()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Phone number is required.' },
+        });
+        return;
       }
+
+      const digits = phone.toString().trim().replace(/\D/g, '');
+      if (digits.length !== 10) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Phone number must be exactly 10 digits.' },
+        });
+        return;
+      }
+      const cleanPhone = digits;
 
       // Determine userCode: prefer invitation.userCode, or generate next sequential code
       const userCodeToAssign = invitation.userCode || (await UserCodeService.getNextUserCode());

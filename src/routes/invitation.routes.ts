@@ -23,7 +23,7 @@ const acceptInvitationSchema = z.object({
   token: z.string().min(10),
   fullName: z.string().min(2),
   password: z.string().min(8),
-  phone: z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(z.literal('')),
+  phone: z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits'),
   department: z.string().optional(),
   jobTitle: z.string().optional(),
   timezone: z.string().optional(),

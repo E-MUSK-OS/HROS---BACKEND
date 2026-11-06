@@ -28,12 +28,19 @@ const updateStatusSchema = z.object({
   status: z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED']),
 });
 
+const updateMemberSchema = z.object({
+  role: z.enum(['ADMIN', 'USER']).optional(),
+  department: z.string().optional().nullable(),
+  jobTitle: z.string().optional().nullable(),
+});
+
 router.use(requireAuth);
 
 router.get('/', requireAdmin, UserController.listMembers);
 router.get('/select', UserController.listActiveMembersForSelect);
 router.put('/profile', validateRequest({ body: updateProfileSchema }), UserController.updateOwnProfile);
 router.get('/:id', UserController.getMember);
+router.patch('/:id', requireAdmin, validateRequest({ body: updateMemberSchema }), UserController.updateMember);
 router.patch('/:id/status', requireAdmin, validateRequest({ body: updateStatusSchema }), UserController.updateMemberStatus);
 router.delete('/:id', requireAdmin, UserController.deleteMember);
 

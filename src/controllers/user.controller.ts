@@ -319,14 +319,15 @@ export class UserController {
         }
       }
 
-      // Note: role and status are intentionally excluded to enforce security boundaries
+      // Note: role and status are intentionally excluded from self-updates.
+      // Regular employees cannot edit Department or Role/Title; only Sub Admin/Super Admin can.
       const updatedUser = await prisma.user.update({
         where: { id: userId },
         data: {
           ...(fullName && { fullName: fullName.trim() }),
           phone: cleanPhone !== undefined ? cleanPhone : undefined,
-          department: department !== undefined ? department : undefined,
-          jobTitle: jobTitle !== undefined ? jobTitle : undefined,
+          ...(isOperatorAdmin && department !== undefined && { department }),
+          ...(isOperatorAdmin && jobTitle !== undefined && { jobTitle }),
           timezone: timezone !== undefined ? timezone : undefined,
           avatarUrl: avatarUrl !== undefined ? avatarUrl : undefined,
           notificationPreferences: notificationPreferences !== undefined ? notificationPreferences : undefined,
@@ -482,6 +483,95 @@ export class UserController {
       res.json({
         success: true,
         data: { user: updated },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin / Sub Admin: Update managed member's role, department, and job title
+  static async updateMember(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+      const adminId = operator.userId;
+      const { role, department, jobTitle } = req.body;
+
+      const targetUser = await prisma.user.findUnique({
+        where: { id },
+      });
+
+      if (!targetUser) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Member not found.' },
+        });
+        return;
+      }
+
+      // Check workspace boundary: non-super-admins can only manage their own workspace members
+      if (!operator.isSuperAdmin && targetUser.adminId !== adminId && targetUser.id !== adminId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'You do not have permission to manage this user.' },
+        });
+        return;
+      }
+
+      if (targetUser.isSuperAdmin) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Master Admin cannot be modified.' },
+        });
+        return;
+      }
+
+      // Safeguard: Do not demote the last active admin
+      if (targetUser.role === Role.ADMIN && role === Role.USER) {
+        const activeAdminCount = await prisma.user.count({
+          where: { role: Role.ADMIN, status: AccountStatus.ACTIVE },
+        });
+        if (activeAdminCount <= 1) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'The primary workspace Admin cannot be demoted to User.' },
+          });
+          return;
+        }
+      }
+
+      const updated = await prisma.user.update({
+        where: { id },
+        data: {
+          ...(role && { role: role as Role }),
+          ...(department !== undefined && { department: department ? department.trim() : null }),
+          ...(jobTitle !== undefined && { jobTitle: jobTitle ? jobTitle.trim() : null }),
+        },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          userCode: true,
+          role: true,
+          department: true,
+          jobTitle: true,
+          status: true,
+        },
+      });
+
+      await AuditService.log({
+        actorId: adminId,
+        action: 'MEMBER_UPDATED_BY_SUB_ADMIN',
+        entityType: 'USER',
+        entityId: id,
+        metadata: { role, department, jobTitle, targetEmail: targetUser.email },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { user: updated },
+        message: `Member ${updated.fullName} updated successfully.`,
       });
     } catch (error) {
       next(error);

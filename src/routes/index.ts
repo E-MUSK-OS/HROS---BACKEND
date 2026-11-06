@@ -15,6 +15,7 @@ import uploadRoutes from './upload.routes';
 import masterAdminRoutes from './masterAdmin.routes';
 import calendarRoutes from './calendar.routes';
 import leaveRoutes from './leave.routes';
+import departmentRoutes from './department.routes';
 
 const router = Router();
 
@@ -34,5 +35,6 @@ router.use('/uploads', uploadRoutes);
 router.use('/master-admin', masterAdminRoutes);
 router.use('/calendar', calendarRoutes);
 router.use('/leaves', leaveRoutes);
+router.use('/departments', departmentRoutes);
 
 export default router;
