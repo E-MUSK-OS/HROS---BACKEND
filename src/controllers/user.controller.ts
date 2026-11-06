@@ -636,7 +636,17 @@ export class UserController {
           });
         }
 
-        // 14. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
+        // 14. Clean up any historical invitations for this member so their userCode is immediately liberated
+        await tx.invitation.deleteMany({
+          where: {
+            OR: [
+              { email: targetUser.email },
+              ...(targetUser.userCode ? [{ userCode: targetUser.userCode }] : []),
+            ],
+          },
+        });
+
+        // 15. Finally delete the user record (cascading deletes will handle memberships, tokens, etc.)
         await tx.user.delete({
           where: { id },
         });
