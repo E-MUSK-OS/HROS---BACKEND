@@ -6,6 +6,7 @@ const auth_service_1 = require("../services/auth.service");
 const email_service_1 = require("../services/email.service");
 const audit_service_1 = require("../services/audit.service");
 const socket_service_1 = require("../services/socket.service");
+const notification_service_1 = require("../services/notification.service");
 const config_1 = require("../config");
 const userCode_service_1 = require("../services/userCode.service");
 const client_1 = require("@prisma/client");
@@ -30,6 +31,21 @@ class InvitationController {
         try {
             const { email, department, jobTitle, userCode: customUserCode } = req.body;
             const normalizedEmail = email.toLowerCase().trim();
+            // Validate required fields
+            if (!department || !department.trim()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Department is required when sending an invitation.' },
+                });
+                return;
+            }
+            if (!jobTitle || !jobTitle.trim()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Job Title is required when sending an invitation.' },
+                });
+                return;
+            }
             // Check if user already exists with this email (case-insensitive)
             const existingUser = await prisma_1.prisma.user.findFirst({
                 where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
@@ -542,18 +558,22 @@ class InvitationController {
                 return;
             }
             const passwordHash = await auth_service_1.AuthService.hashPassword(password);
-            let cleanPhone = null;
-            if (phone && phone.toString().trim()) {
-                const digits = phone.toString().trim().replace(/\D/g, '');
-                if (digits.length !== 10) {
-                    res.status(400).json({
-                        success: false,
-                        error: { message: 'Phone number must be exactly 10 digits.' },
-                    });
-                    return;
-                }
-                cleanPhone = digits;
+            if (!phone || !phone.toString().trim()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Phone number is required.' },
+                });
+                return;
             }
+            const digits = phone.toString().trim().replace(/\D/g, '');
+            if (digits.length !== 10) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Phone number must be exactly 10 digits.' },
+                });
+                return;
+            }
+            const cleanPhone = digits;
             // Determine userCode: prefer invitation.userCode, or generate next sequential code
             const userCodeToAssign = invitation.userCode || (await userCode_service_1.UserCodeService.getNextUserCode());
             // Transactional: Create User with USER role, mark invitation ACCEPTED
@@ -606,6 +626,17 @@ class InvitationController {
             });
             // Real-time WebSocket emission to company workspace & Master Admin
             socket_service_1.SocketService.notifyCompany(invitation.invitedById, 'team:member_joined', newUser);
+            // In-App Notification and Web Push to inviting company admin
+            notification_service_1.NotificationService.create({
+                userId: invitation.invitedById,
+                actorId: newUser.id,
+                title: 'Team Member Joined',
+                message: `${newUser.fullName} accepted their invitation and joined your workspace (${newUser.userCode}).`,
+                type: client_1.NotificationType.USER_REGISTRATION,
+                link: '/team',
+            }).catch((notifErr) => {
+                console.warn('[Invitation] Failed to dispatch admin notification:', notifErr);
+            });
             res.status(201).json({
                 success: true,
                 data: {

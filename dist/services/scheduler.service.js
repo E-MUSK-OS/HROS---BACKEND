@@ -280,11 +280,6 @@ class SchedulerService {
             });
             if (!activeUsersWithDob.length)
                 return;
-            // Cache master admin IDs for optional governance alerts
-            const masterAdmins = await prisma_1.prisma.user.findMany({
-                where: { isSuperAdmin: true, status: 'ACTIVE' },
-                select: { id: true, notificationPreferences: true },
-            });
             for (const employee of activeUsersWithDob) {
                 if (!employee.dateOfBirth)
                     continue;
@@ -328,16 +323,13 @@ class SchedulerService {
                     const coAdmins = await prisma_1.prisma.user.findMany({
                         where: {
                             role: 'ADMIN',
+                            isSuperAdmin: false,
                             status: 'ACTIVE',
                             OR: [{ id: employee.adminId }, { adminId: employee.adminId }],
                         },
                         select: { id: true },
                     });
                     coAdmins.forEach((a) => recipientIds.add(a.id));
-                }
-                else if (employee.role === 'ADMIN') {
-                    // Employee is the company admin: notify master admins
-                    masterAdmins.forEach((ma) => recipientIds.add(ma.id));
                 }
                 // Exclude the employee themselves from recipient list (admin shouldn't get notified of themselves)
                 recipientIds.delete(employee.id);

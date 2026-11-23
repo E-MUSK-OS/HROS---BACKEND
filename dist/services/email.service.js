@@ -160,14 +160,14 @@ class EmailService {
     // --- Templates ---
     static async sendWorkspaceInvitation(params) {
         const inviteUrl = `${config_1.config.frontendUrl}/join-workspace?token=${params.token}`;
-        const formattedExpiry = params.expiresAt.toLocaleDateString('en-US', {
+        const formattedExpiry = params.expiresAt.toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
             month: 'short',
             day: 'numeric',
             year: 'numeric',
             hour: '2-digit',
             minute: '2-digit',
-            timeZoneName: 'short',
-        });
+        }) + ' IST';
         const subject = "You're invited to join HROS Workspace";
         const html = `
 <!DOCTYPE html>
@@ -431,7 +431,7 @@ Sent by HROS Security & Workspace Governance
       ${params.jobTitle ? `<div class="meta-row"><span class="meta-label">Job Title:</span><span class="meta-val">${params.jobTitle}</span></div>` : ''}
       <div class="meta-row">
         <span class="meta-label">Request Time:</span>
-        <span class="meta-val">${new Date().toUTCString()}</span>
+        <span class="meta-val">${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })} IST</span>
       </div>
     </div>
 
@@ -458,7 +458,7 @@ A user has requested to register as an ADMIN on the HROS platform:
 - Full Name: ${params.applicantName}
 - Email: ${params.applicantEmail}
 ${params.phone ? `- Phone: ${params.phone}\n` : ''}- Role: ADMIN
-- Time: ${new Date().toUTCString()}
+- Time: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })} IST
 
 To give permission and approve this admin login, click:
 ${approveUrl}

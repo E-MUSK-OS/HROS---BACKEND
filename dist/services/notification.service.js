@@ -135,26 +135,10 @@ class NotificationService {
                 console.warn(`[NotificationService] Target user ${params.userId} not found.`);
                 return null;
             }
-            // Master Admin guard: SuperAdmin should NEVER receive operational reports, tasks, announcements, or leaves
-            if (user.isSuperAdmin) {
-                const barredTypes = [
-                    client_1.NotificationType.REPORT_SUBMITTED,
-                    client_1.NotificationType.REPORT_APPROVED,
-                    client_1.NotificationType.REPORT_REJECTED,
-                    client_1.NotificationType.REPORT_CHANGES_REQUESTED,
-                    client_1.NotificationType.TASK_ASSIGNED,
-                    client_1.NotificationType.TASK_REASSIGNED,
-                    client_1.NotificationType.TASK_STATUS_CHANGED,
-                    client_1.NotificationType.DEADLINE_UPCOMING,
-                    client_1.NotificationType.TASK_OVERDUE,
-                    client_1.NotificationType.LEAVE_REQUEST,
-                    client_1.NotificationType.LEAVE_APPROVED,
-                    client_1.NotificationType.LEAVE_REJECTED,
-                    client_1.NotificationType.ANNOUNCEMENT,
-                ];
-                if (barredTypes.includes(params.type)) {
-                    return null;
-                }
+            // Master Admin guard: SuperAdmin should ONLY receive new registration request notifications
+            const isUserSuperAdmin = Boolean(user.isSuperAdmin || user.email === 'netutechno@gmail.com');
+            if (isUserSuperAdmin && params.type !== client_1.NotificationType.USER_REGISTRATION) {
+                return null;
             }
             const prefs = user.notificationPreferences;
             const isAllowed = this.shouldNotify(params.type, prefs);
@@ -179,27 +163,7 @@ class NotificationService {
                 where: {
                     userId: params.userId,
                     isRead: false,
-                    ...(user.isSuperAdmin
-                        ? {
-                            type: {
-                                notIn: [
-                                    client_1.NotificationType.ANNOUNCEMENT,
-                                    client_1.NotificationType.LEAVE_REQUEST,
-                                    client_1.NotificationType.LEAVE_APPROVED,
-                                    client_1.NotificationType.LEAVE_REJECTED,
-                                    client_1.NotificationType.REPORT_SUBMITTED,
-                                    client_1.NotificationType.REPORT_APPROVED,
-                                    client_1.NotificationType.REPORT_REJECTED,
-                                    client_1.NotificationType.REPORT_CHANGES_REQUESTED,
-                                    client_1.NotificationType.TASK_ASSIGNED,
-                                    client_1.NotificationType.TASK_REASSIGNED,
-                                    client_1.NotificationType.TASK_STATUS_CHANGED,
-                                    client_1.NotificationType.DEADLINE_UPCOMING,
-                                    client_1.NotificationType.TASK_OVERDUE,
-                                ],
-                            },
-                        }
-                        : {}),
+                    ...(isUserSuperAdmin ? { type: client_1.NotificationType.USER_REGISTRATION } : {}),
                 },
             });
             // 3. Emit real-time WebSocket events to user's private channel
@@ -254,8 +218,12 @@ class NotificationService {
      */
     static async notifyAdmins(params, companyAdminId) {
         const adminQuery = {
-            OR: [{ isSuperAdmin: true }, { role: 'ADMIN' }],
+            OR: [{ role: 'ADMIN', isSuperAdmin: false }],
         };
+        // Master Admin only receives USER_REGISTRATION requests
+        if (params.type === client_1.NotificationType.USER_REGISTRATION) {
+            adminQuery.OR.push({ isSuperAdmin: true });
+        }
         if (companyAdminId) {
             adminQuery.OR.push({ id: companyAdminId });
         }

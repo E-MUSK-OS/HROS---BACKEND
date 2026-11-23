@@ -69,6 +69,24 @@ export class CalendarController {
       const minutesBefore = typeof reminderMinutes === 'number' ? Math.max(0, reminderMinutes) : 10;
       const remindAt = new Date(targetDate.getTime() - minutesBefore * 60 * 1000);
 
+      // Prevent accidental rapid duplicate submissions (within 5 seconds)
+      const recentDuplicate = await prisma.calendarEvent.findFirst({
+        where: {
+          userId,
+          title: title.trim(),
+          date: targetDate,
+          createdAt: { gte: new Date(Date.now() - 5000) },
+        },
+      });
+
+      if (recentDuplicate) {
+        res.status(200).json({
+          success: true,
+          data: { event: recentDuplicate },
+        });
+        return;
+      }
+
       const event = await prisma.calendarEvent.create({
         data: {
           userId,

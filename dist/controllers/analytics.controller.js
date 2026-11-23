@@ -234,12 +234,11 @@ class AnalyticsController {
                 where: { id: userId },
                 select: { adminId: true, role: true },
             });
-            const birthdays = await AnalyticsController.getWorkspaceBirthdays({
-                adminId: currentUserRecord?.adminId || null,
-                isSuperAdmin: false,
-                currentUserId: userId,
-                isCurrentUserAdmin: false,
-            });
+            // Birthday celebrations are restricted to Sub Admin panel only
+            const birthdays = {
+                today: [],
+                upcoming: [],
+            };
             res.json({
                 success: true,
                 data: {

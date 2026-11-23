@@ -40,6 +40,7 @@ const forwardMessageSchema = zod_1.z.object({
 });
 router.use(auth_middleware_1.requireAuth);
 router.get('/', conversation_controller_1.ConversationController.listConversations);
+router.get('/admin/audit-chat', conversation_controller_1.ConversationController.getUserAuditChat);
 router.post('/direct', (0, validation_middleware_1.validateRequest)({ body: directMessageSchema }), conversation_controller_1.ConversationController.getOrCreateDirectConversation);
 router.post('/group', (0, validation_middleware_1.validateRequest)({ body: groupMessageSchema }), conversation_controller_1.ConversationController.createGroupConversation);
 router.get('/:id/messages', conversation_controller_1.ConversationController.getMessages);

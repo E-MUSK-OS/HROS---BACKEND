@@ -27,11 +27,17 @@ const updateProfileSchema = zod_1.z.object({
 const updateStatusSchema = zod_1.z.object({
     status: zod_1.z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED']),
 });
+const updateMemberSchema = zod_1.z.object({
+    role: zod_1.z.enum(['ADMIN', 'USER']).optional(),
+    department: zod_1.z.string().optional().nullable(),
+    jobTitle: zod_1.z.string().optional().nullable(),
+});
 router.use(auth_middleware_1.requireAuth);
 router.get('/', role_middleware_1.requireAdmin, user_controller_1.UserController.listMembers);
 router.get('/select', user_controller_1.UserController.listActiveMembersForSelect);
 router.put('/profile', (0, validation_middleware_1.validateRequest)({ body: updateProfileSchema }), user_controller_1.UserController.updateOwnProfile);
 router.get('/:id', user_controller_1.UserController.getMember);
+router.patch('/:id', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: updateMemberSchema }), user_controller_1.UserController.updateMember);
 router.patch('/:id/status', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: updateStatusSchema }), user_controller_1.UserController.updateMemberStatus);
 router.delete('/:id', role_middleware_1.requireAdmin, user_controller_1.UserController.deleteMember);
 exports.default = router;

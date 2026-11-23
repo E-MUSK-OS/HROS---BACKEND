@@ -46,27 +46,16 @@ class UserCodeService {
     /**
      * Automatically generates the next unique sequential User Code for an employee under a Sub Admin's workspace.
      * Format: PREFIX-002, PREFIX-003, ... (PREFIX-001 is reserved exclusively for the Sub Admin).
-     * Numbers are 3 digits (-001, -002, -003...).
-     * If any user leaves/is deleted, existing user codes remain unaffected and the sequence does not decrement.
+     * Finds the lowest available slot starting from 002.
+     * If a user (e.g. 003) is deleted, the next user invited will cover that empty gap (003).
+     * When all gaps are filled, it continues sequentially (e.g. 011).
      */
     static async getNextUserCodeForAdmin(adminId, customPrefix) {
         const prefix = await this.resolveAdminPrefix(adminId, customPrefix);
         const prefixWithHyphen = `${prefix}-`;
         const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
-        // Fetch existing codes: admin themselves, users belonging to this admin, and invitations sent by this admin
-        const [adminUser, adminUsers, adminInvitations, allUsersWithPrefix, allInvsWithPrefix] = await Promise.all([
-            prisma_1.prisma.user.findUnique({
-                where: { id: adminId },
-                select: { userCode: true },
-            }),
-            prisma_1.prisma.user.findMany({
-                where: { adminId },
-                select: { userCode: true },
-            }),
-            prisma_1.prisma.invitation.findMany({
-                where: { invitedById: adminId },
-                select: { userCode: true },
-            }),
+        // Fetch existing codes from active users and active PENDING invitations with this prefix
+        const [allUsersWithPrefix, pendingInvsWithPrefix] = await Promise.all([
             prisma_1.prisma.user.findMany({
                 where: {
                     userCode: {
@@ -78,6 +67,7 @@ class UserCodeService {
             }),
             prisma_1.prisma.invitation.findMany({
                 where: {
+                    status: 'PENDING',
                     userCode: {
                         startsWith: prefixWithHyphen,
                         mode: 'insensitive',
@@ -86,68 +76,55 @@ class UserCodeService {
                 select: { userCode: true },
             }),
         ]);
-        // Track all globally used codes for this prefix to prevent any collision
+        // Track all globally used codes for this prefix
         const allUsedCodes = new Set();
+        const takenNumbers = new Set();
+        // Always reserve sequence 1 for the Sub Admin (e.g. NETU-001)
+        takenNumbers.add(1);
         for (const u of allUsersWithPrefix) {
-            if (u.userCode)
-                allUsedCodes.add(u.userCode.toUpperCase());
-        }
-        for (const inv of allInvsWithPrefix) {
-            if (inv.userCode)
-                allUsedCodes.add(inv.userCode.toUpperCase());
-        }
-        // Determine max sequence strictly under this Sub Admin
-        // Admin is always 001, so employees start at least from 002
-        let maxSequence = 1;
-        if (adminUser?.userCode) {
-            const match = adminUser.userCode.match(regex);
-            if (match && match[1]) {
-                const num = parseInt(match[1], 10);
-                if (!isNaN(num) && num > maxSequence) {
-                    maxSequence = num;
-                }
-            }
-        }
-        for (const u of adminUsers) {
             if (u.userCode) {
-                const match = u.userCode.match(regex);
+                const codeUpper = u.userCode.trim().toUpperCase();
+                allUsedCodes.add(codeUpper);
+                const match = codeUpper.match(regex);
                 if (match && match[1]) {
                     const num = parseInt(match[1], 10);
-                    if (!isNaN(num) && num > maxSequence) {
-                        maxSequence = num;
-                    }
+                    if (!isNaN(num))
+                        takenNumbers.add(num);
                 }
             }
         }
-        for (const inv of adminInvitations) {
+        for (const inv of pendingInvsWithPrefix) {
             if (inv.userCode) {
-                const match = inv.userCode.match(regex);
+                const codeUpper = inv.userCode.trim().toUpperCase();
+                allUsedCodes.add(codeUpper);
+                const match = codeUpper.match(regex);
                 if (match && match[1]) {
                     const num = parseInt(match[1], 10);
-                    if (!isNaN(num) && num > maxSequence) {
-                        maxSequence = num;
-                    }
+                    if (!isNaN(num))
+                        takenNumbers.add(num);
                 }
             }
         }
-        let nextNumber = maxSequence + 1;
-        let candidate = this.formatCode(prefix, nextNumber);
-        // Guarantee absolute global uniqueness
-        while (allUsedCodes.has(candidate.toUpperCase())) {
-            nextNumber++;
-            candidate = this.formatCode(prefix, nextNumber);
+        // Find the lowest available sequence number starting from 2
+        let sequence = 2;
+        while (true) {
+            const candidate = this.formatCode(prefix, sequence);
+            if (!takenNumbers.has(sequence) && !allUsedCodes.has(candidate.toUpperCase())) {
+                return candidate;
+            }
+            sequence++;
         }
-        return candidate;
     }
     /**
      * Fallback for general code generation when admin context is not explicitly passed.
-     * Formats numbers into 3 digits (e.g. PREFIX-001, PREFIX-002).
+     * Formats numbers into 3 digits (e.g. PREFIX-002, PREFIX-003).
+     * Automatically covers empty slots/gaps.
      */
     static async getNextUserCode(prefixInput) {
         const prefix = this.cleanPrefix(prefixInput || this.DEFAULT_PREFIX);
         const prefixWithHyphen = `${prefix}-`;
         const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
-        const [usersWithCode, invitationsWithCode] = await Promise.all([
+        const [usersWithCode, pendingInvitations] = await Promise.all([
             prisma_1.prisma.user.findMany({
                 where: {
                     userCode: {
@@ -159,6 +136,7 @@ class UserCodeService {
             }),
             prisma_1.prisma.invitation.findMany({
                 where: {
+                    status: 'PENDING',
                     userCode: {
                         startsWith: prefixWithHyphen,
                         mode: 'insensitive',
@@ -168,38 +146,40 @@ class UserCodeService {
             }),
         ]);
         const allCodes = new Set();
-        let maxSequence = 0;
+        const takenNumbers = new Set();
+        takenNumbers.add(1); // 1 is reserved for Admin
         for (const u of usersWithCode) {
             if (u.userCode) {
-                allCodes.add(u.userCode.toUpperCase());
-                const match = u.userCode.match(regex);
+                const codeUpper = u.userCode.trim().toUpperCase();
+                allCodes.add(codeUpper);
+                const match = codeUpper.match(regex);
                 if (match && match[1]) {
                     const num = parseInt(match[1], 10);
-                    if (!isNaN(num) && num > maxSequence) {
-                        maxSequence = num;
-                    }
+                    if (!isNaN(num))
+                        takenNumbers.add(num);
                 }
             }
         }
-        for (const inv of invitationsWithCode) {
+        for (const inv of pendingInvitations) {
             if (inv.userCode) {
-                allCodes.add(inv.userCode.toUpperCase());
-                const match = inv.userCode.match(regex);
+                const codeUpper = inv.userCode.trim().toUpperCase();
+                allCodes.add(codeUpper);
+                const match = codeUpper.match(regex);
                 if (match && match[1]) {
                     const num = parseInt(match[1], 10);
-                    if (!isNaN(num) && num > maxSequence) {
-                        maxSequence = num;
-                    }
+                    if (!isNaN(num))
+                        takenNumbers.add(num);
                 }
             }
         }
-        let nextNumber = maxSequence + 1;
-        let candidate = this.formatCode(prefix, nextNumber);
-        while (allCodes.has(candidate.toUpperCase())) {
-            nextNumber++;
-            candidate = this.formatCode(prefix, nextNumber);
+        let sequence = 2;
+        while (true) {
+            const candidate = this.formatCode(prefix, sequence);
+            if (!takenNumbers.has(sequence) && !allCodes.has(candidate.toUpperCase())) {
+                return candidate;
+            }
+            sequence++;
         }
-        return candidate;
     }
     /**
      * Checks if a specific User Code is available.
@@ -218,6 +198,7 @@ class UserCodeService {
             prisma_1.prisma.invitation.count({
                 where: {
                     userCode: { equals: trimmed, mode: 'insensitive' },
+                    status: 'PENDING',
                     ...(excludeInvitationId ? { id: { not: excludeInvitationId } } : {}),
                 },
             }),

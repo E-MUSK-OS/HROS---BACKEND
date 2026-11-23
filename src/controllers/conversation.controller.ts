@@ -1084,10 +1084,10 @@ export class ConversationController {
         return;
       }
 
-      // If already pinned, only the user who pinned it (or admin) can unpin it
+      // If already pinned, strictly only the user who pinned it can unpin it
       if (message.isPinned) {
-        const isPinner = message.pinnedById === userId;
-        if (!isPinner && !isPrivileged) {
+        const isPinner = message.pinnedById ? message.pinnedById === userId : isPrivileged;
+        if (!isPinner) {
           res.status(403).json({
             success: false,
             error: { message: 'Only the person who pinned this message can unpin it' },
@@ -1525,6 +1525,159 @@ export class ConversationController {
       res.json({
         success: true,
         data: { message: 'You have left the conversation' },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin only: Secretly inspect direct chat history between two users in the workspace
+  static async getUserAuditChat(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const admin = req.user!;
+      if (admin.role !== Role.ADMIN) {
+        res.status(403).json({ success: false, error: { message: 'Access denied: Workspace Administrator only' } });
+        return;
+      }
+
+      const user1Id = req.query.user1Id as string | undefined;
+      const user2Id = req.query.user2Id as string | undefined;
+
+      if (!user1Id || !user2Id) {
+        res.status(400).json({ success: false, error: { message: 'Both user1Id and user2Id are required' } });
+        return;
+      }
+
+      if (user1Id === user2Id) {
+        res.status(400).json({ success: false, error: { message: 'User 1 and User 2 must be different users' } });
+        return;
+      }
+
+      // Verify that both users belong to this admin's workspace
+      const andConditions: any[] = [
+        { id: { in: [user1Id, user2Id] } },
+      ];
+
+      if (!admin.isSuperAdmin) {
+        andConditions.push({
+          OR: [
+            { adminId: admin.userId },
+            { id: admin.userId },
+          ],
+        });
+      }
+
+      const allowedUsers = await prisma.user.findMany({
+        where: {
+          AND: andConditions,
+        },
+        select: {
+          id: true,
+          fullName: true,
+          avatarUrl: true,
+          email: true,
+          department: true,
+          jobTitle: true,
+          role: true,
+          userCode: true,
+        },
+      });
+
+      if (allowedUsers.length < 2) {
+        res.status(404).json({ success: false, error: { message: 'One or both users could not be found in your workspace' } });
+        return;
+      }
+
+      const user1 = allowedUsers.find((u) => u.id === user1Id)!;
+      const user2 = allowedUsers.find((u) => u.id === user2Id)!;
+
+      // Find the direct conversation between user1 and user2
+      const conversation = await prisma.conversation.findFirst({
+        where: {
+          type: ConversationType.DIRECT,
+          AND: [
+            { memberships: { some: { userId: user1Id } } },
+            { memberships: { some: { userId: user2Id } } },
+          ],
+        },
+        include: {
+          memberships: {
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  avatarUrl: true,
+                  email: true,
+                  department: true,
+                  jobTitle: true,
+                  userCode: true,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!conversation) {
+        res.json({
+          success: true,
+          data: {
+            conversation: null,
+            user1,
+            user2,
+            messages: [],
+            totalMessages: 0,
+          },
+        });
+        return;
+      }
+
+      // Fetch all messages in ascending order
+      // (WITHOUT modifying read receipts, seen status, or broadcasting any Socket events!)
+      const messages = await db.message.findMany({
+        where: {
+          conversationId: conversation.id,
+        },
+        include: {
+          sender: {
+            select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, userCode: true },
+          },
+          replyTo: {
+            select: {
+              id: true,
+              content: true,
+              attachmentUrl: true,
+              isDeleted: true,
+              sender: {
+                select: { id: true, fullName: true, avatarUrl: true },
+              },
+            },
+          },
+          reactions: {
+            include: {
+              user: {
+                select: { id: true, fullName: true, avatarUrl: true },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      res.json({
+        success: true,
+        data: {
+          conversation: {
+            id: conversation.id,
+            createdAt: conversation.createdAt,
+            updatedAt: conversation.updatedAt,
+          },
+          user1,
+          user2,
+          messages,
+          totalMessages: messages.length,
+        },
       });
     } catch (error) {
       next(error);
