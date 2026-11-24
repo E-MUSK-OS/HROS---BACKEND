@@ -3,3 +3,6 @@ uploads
 *.log
 coverage
 .DS_Store
+.env
+HROS---BACKEND/
+

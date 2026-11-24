@@ -148,7 +148,7 @@ class AuthController {
                     success: false,
                     error: {
                         code: 'FORBIDDEN_ACTION',
-                        message: 'Master Administrator cannot be registered via public signup. Master Admin initialization is performed through the sovereign setup portal only.',
+                        message: 'This role cannot be registered via public signup.',
                     },
                 });
                 return;
@@ -160,7 +160,7 @@ class AuthController {
                         success: false,
                         error: {
                             code: 'ACCOUNT_PENDING_APPROVAL',
-                            message: 'A registration request for this email is currently pending authorization from the Master Administrator.',
+                            message: 'A registration request for this email is currently pending administrative review.',
                         },
                     });
                     return;
@@ -250,7 +250,7 @@ class AuthController {
                 success: true,
                 data: {
                     requiresApproval: true,
-                    message: 'Registration submitted successfully! Your account request has been forwarded to the Master Administrator for review. You will be able to log in once your account has been approved.',
+                    message: 'Registration submitted successfully! Your account request has been forwarded for review. You will be able to log in once your account has been approved.',
                     user: {
                         id: user.id,
                         email: user.email,
@@ -364,7 +364,7 @@ class AuthController {
                     success: false,
                     error: {
                         code: 'ACCOUNT_PENDING_APPROVAL',
-                        message: 'Your registration request is pending approval from the Master Administrator. You will be able to log in once approval has been granted.',
+                        message: 'Your registration request is pending approval. You will be able to log in once approval has been granted.',
                     },
                 });
                 return;

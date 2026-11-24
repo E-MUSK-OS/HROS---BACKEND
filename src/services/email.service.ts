@@ -211,7 +211,7 @@ export class EmailService {
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
     .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
     .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
@@ -225,7 +225,17 @@ export class EmailService {
 </head>
 <body>
   <div class="card">
-    <div class="logo-badge">H</div>
+    <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 24px 0; border-collapse: separate;">
+      <tr>
+        <td width="44" height="44" align="center" valign="middle" style="width: 44px; height: 44px; background-color: #052659; border-radius: 12px; text-align: center; vertical-align: middle; color: #FFFFFF; font-weight: 900; font-size: 22px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 44px; mso-line-height-rule: exactly; padding: 0;">
+          H
+        </td>
+        <td style="padding-left: 12px; vertical-align: middle;">
+          <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
+          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
+        </td>
+      </tr>
+    </table>
     <h1>Join HROS Workspace</h1>
     <p>Hello,</p>
     <p><strong>${params.inviterName}</strong> has invited you to collaborate on the <strong>HROS</strong> team workspace as an active member.</p>
@@ -300,7 +310,7 @@ Sent by HROS | Team Workspace & Task Management
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
     .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 22px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
     .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
@@ -309,7 +319,17 @@ Sent by HROS | Team Workspace & Task Management
 </head>
 <body>
   <div class="card">
-    <div class="logo-badge">H</div>
+    <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 24px 0; border-collapse: separate;">
+      <tr>
+        <td width="44" height="44" align="center" valign="middle" style="width: 44px; height: 44px; background-color: #052659; border-radius: 12px; text-align: center; vertical-align: middle; color: #FFFFFF; font-weight: 900; font-size: 22px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 44px; mso-line-height-rule: exactly; padding: 0;">
+          H
+        </td>
+        <td style="padding-left: 12px; vertical-align: middle;">
+          <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
+          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
+        </td>
+      </tr>
+    </table>
     <h1>Reset Your HROS Password</h1>
     <p>Hi ${params.userName},</p>
     <p>We received a request to reset your password for your HROS account. Click the button below to set a new password:</p>
@@ -365,7 +385,7 @@ Sent by HROS
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
     .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; }
+    .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 14px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
     .otp-container { text-align: center; margin: 28px 0; padding: 24px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; }
@@ -378,7 +398,17 @@ Sent by HROS
 </head>
 <body>
   <div class="card">
-    <div class="logo-badge">H</div>
+    <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 24px 0; border-collapse: separate;">
+      <tr>
+        <td width="44" height="44" align="center" valign="middle" style="width: 44px; height: 44px; background-color: #052659; border-radius: 12px; text-align: center; vertical-align: middle; color: #FFFFFF; font-weight: 900; font-size: 22px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 44px; mso-line-height-rule: exactly; padding: 0;">
+          H
+        </td>
+        <td style="padding-left: 12px; vertical-align: middle;">
+          <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
+          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
+        </td>
+      </tr>
+    </table>
     <h1>Password Reset Verification</h1>
     <p>Hello <strong>${params.userName}</strong>,</p>
     <p>We received a request to reset the password for your HROS <strong>${roleText}</strong> account (<span style="color:#052659; font-weight:600;">${params.to}</span>).</p>
@@ -455,7 +485,7 @@ Sent by HROS Security & Workspace Governance
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
     .card { max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
+    .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 12px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
     .meta-box { background-color: #F0F8FF; border-radius: 12px; border: 1px solid #C1E8FF; padding: 20px; margin: 24px 0; }
@@ -471,7 +501,17 @@ Sent by HROS Security & Workspace Governance
 </head>
 <body>
   <div class="card">
-    <div class="logo-badge">H</div>
+    <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 24px 0; border-collapse: separate;">
+      <tr>
+        <td width="44" height="44" align="center" valign="middle" style="width: 44px; height: 44px; background-color: #052659; border-radius: 12px; text-align: center; vertical-align: middle; color: #FFFFFF; font-weight: 900; font-size: 22px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 44px; mso-line-height-rule: exactly; padding: 0;">
+          H
+        </td>
+        <td style="padding-left: 12px; vertical-align: middle;">
+          <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
+          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
+        </td>
+      </tr>
+    </table>
     <h1>Administrator Access Request</h1>
     <p>A new user has registered on the HROS platform requesting the <strong>ADMIN</strong> role. As the Master Administrator, your authorization is required before this user can sign in.</p>
     
@@ -567,7 +607,7 @@ Note: The user cannot log in until you grant permission.
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
     .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
-    .logo-badge { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; background: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; }
+    .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 16px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
     .btn { display: inline-block; background-color: #052659; color: #FFFFFF !important; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 32px; border-radius: 10px; margin: 24px 0; text-align: center; box-shadow: 0 4px 14px rgba(5, 38, 89, 0.25); }
@@ -576,7 +616,17 @@ Note: The user cannot log in until you grant permission.
 </head>
 <body>
   <div class="card">
-    <div class="logo-badge">H</div>
+    <table cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 24px 0; border-collapse: separate;">
+      <tr>
+        <td width="44" height="44" align="center" valign="middle" style="width: 44px; height: 44px; background-color: #052659; border-radius: 12px; text-align: center; vertical-align: middle; color: #FFFFFF; font-weight: 900; font-size: 22px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height: 44px; mso-line-height-rule: exactly; padding: 0;">
+          H
+        </td>
+        <td style="padding-left: 12px; vertical-align: middle;">
+          <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
+          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
+        </td>
+      </tr>
+    </table>
     <h1>Admin Account Approved!</h1>
     <p>Hello <strong>${params.userName}</strong>,</p>
     <p>Great news! Your request for <strong>Administrator</strong> access to the HROS platform has been verified and approved by the master administrator (0107hros@gmail.com).</p>

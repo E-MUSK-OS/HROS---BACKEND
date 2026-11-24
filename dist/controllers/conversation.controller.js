@@ -66,11 +66,19 @@ class ConversationController {
                 const otherMembers = c.memberships.filter((m) => m.userId !== userId);
                 const lastMsg = c.messages?.[0];
                 let updatedMessages = c.messages;
-                if (lastMsg && lastMsg.senderId === userId && !lastMsg.isSeen && otherMembers.length > 0) {
-                    const isRead = otherMembers.some((om) => om.lastReadAt && new Date(om.lastReadAt) >= new Date(lastMsg.createdAt));
-                    if (isRead) {
-                        updatedMessages = [{ ...lastMsg, isSeen: true }];
+                if (lastMsg) {
+                    let sanitizedLastMsg = { ...lastMsg };
+                    if (sanitizedLastMsg.isDeleted) {
+                        sanitizedLastMsg.content = 'This message was deleted';
+                        sanitizedLastMsg.attachmentUrl = null;
                     }
+                    if (sanitizedLastMsg.senderId === userId && !sanitizedLastMsg.isSeen && otherMembers.length > 0) {
+                        const isRead = otherMembers.some((om) => om.lastReadAt && new Date(om.lastReadAt) >= new Date(lastMsg.createdAt));
+                        if (isRead) {
+                            sanitizedLastMsg.isSeen = true;
+                        }
+                    }
+                    updatedMessages = [sanitizedLastMsg];
                 }
                 return {
                     ...c,
@@ -288,6 +296,15 @@ class ConversationController {
                     if (hasBeenRead) {
                         isSeen = true;
                     }
+                }
+                if (m.isDeleted) {
+                    return {
+                        ...m,
+                        content: 'This message was deleted',
+                        attachmentUrl: null,
+                        reactions: [],
+                        isSeen,
+                    };
                 }
                 return {
                     ...m,
@@ -839,11 +856,18 @@ class ConversationController {
                 return;
             }
             if (mode === 'for_everyone') {
-                const canDeleteForEveryone = message.senderId === userId || isPrivileged;
+                if (message.isDeleted) {
+                    res.status(400).json({
+                        success: false,
+                        error: { message: 'Message is already deleted' },
+                    });
+                    return;
+                }
+                const canDeleteForEveryone = message.senderId === userId;
                 if (!canDeleteForEveryone) {
                     res.status(403).json({
                         success: false,
-                        error: { message: 'Only the sender or an administrator can delete this message for everyone' },
+                        error: { message: 'Only the sender can delete this message for everyone' },
                     });
                     return;
                 }
@@ -851,14 +875,12 @@ class ConversationController {
                 await db.messageReaction.deleteMany({
                     where: { messageId },
                 });
-                // Set message as deleted placeholder
+                // Mark message as deleted without destroying the original text/attachments in the DB for audit trail
                 const updated = await db.message.update({
                     where: { id: messageId },
                     data: {
                         isDeleted: true,
                         deletedAt: new Date(),
-                        content: 'This message was deleted',
-                        attachmentUrl: null,
                     },
                     include: {
                         sender: {
@@ -884,12 +906,19 @@ class ConversationController {
                         },
                     },
                 });
+                // Prepare client-facing sanitized message for regular chat
+                const clientSanitized = {
+                    ...updated,
+                    content: 'This message was deleted',
+                    attachmentUrl: null,
+                    reactions: [],
+                };
                 // Broadcast to all participants in conversation
                 socket_service_1.SocketService.broadcastToConversation(conversationId, 'message_deleted', {
                     conversationId,
                     messageId,
                     mode: 'for_everyone',
-                    message: updated,
+                    message: clientSanitized,
                 });
                 const members = await prisma_1.prisma.conversationMembership.findMany({
                     where: { conversationId, userId: { not: userId } },
@@ -900,12 +929,12 @@ class ConversationController {
                         conversationId,
                         messageId,
                         mode: 'for_everyone',
-                        message: updated,
+                        message: clientSanitized,
                     });
                 }
                 res.json({
                     success: true,
-                    data: { mode: 'for_everyone', message: updated },
+                    data: { mode: 'for_everyone', message: clientSanitized },
                 });
                 return;
             }
@@ -1472,6 +1501,13 @@ class ConversationController {
                         },
                     },
                     reactions: {
+                        include: {
+                            user: {
+                                select: { id: true, fullName: true, avatarUrl: true },
+                            },
+                        },
+                    },
+                    deletedForUsers: {
                         include: {
                             user: {
                                 select: { id: true, fullName: true, avatarUrl: true },
