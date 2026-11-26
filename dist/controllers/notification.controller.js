@@ -14,6 +14,70 @@ class NotificationController {
         }
         return where;
     }
+    // Lightweight single-roundtrip badge counts for Sidebar & TopNav
+    static async getBadgeCounts(req, res, next) {
+        try {
+            const userId = req.user.userId;
+            const isSuperAdmin = !!req.user.isSuperAdmin;
+            const role = req.user.role;
+            const adminId = req.user.adminId;
+            const unreadWhere = NotificationController.getUnreadWhere(userId, isSuperAdmin);
+            // Build announcement visibility filter matching AnnouncementController.listAnnouncements
+            const announcementAnd = [];
+            if (!isSuperAdmin) {
+                if (role === 'ADMIN') {
+                    announcementAnd.push({
+                        OR: [{ authorId: userId }, { author: { isSuperAdmin: true } }],
+                    });
+                }
+                else {
+                    announcementAnd.push({ status: 'PUBLISHED' });
+                    if (adminId) {
+                        announcementAnd.push({
+                            OR: [{ authorId: adminId }, { author: { isSuperAdmin: true } }],
+                        });
+                    }
+                    else {
+                        announcementAnd.push({ author: { isSuperAdmin: true } });
+                    }
+                }
+            }
+            announcementAnd.push({ reads: { none: { userId } } });
+            const [unreadNotifications, unreadAnnouncements, unreadChatsRaw, pendingApprovals] = await Promise.all([
+                prisma_1.prisma.notification.count({ where: unreadWhere }),
+                prisma_1.prisma.announcement.count({ where: { AND: announcementAnd } }),
+                prisma_1.prisma.$queryRaw `
+          SELECT COUNT(*)::int AS total
+          FROM "Message" m
+          INNER JOIN "ConversationMembership" cm ON cm."conversationId" = m."conversationId"
+          WHERE cm."userId" = ${userId}
+            AND m."senderId" <> ${userId}
+            AND (cm."lastReadAt" IS NULL OR m."createdAt" > cm."lastReadAt")
+        `.catch(() => [{ total: 0 }]),
+                isSuperAdmin
+                    ? prisma_1.prisma.user.count({
+                        where: {
+                            isApproved: false,
+                            status: { not: 'SUSPENDED' },
+                        },
+                    })
+                    : Promise.resolve(0),
+            ]);
+            const unreadChats = Number(unreadChatsRaw?.[0]?.total || 0);
+            res.json({
+                success: true,
+                data: {
+                    unreadNotifications,
+                    unreadAnnouncements,
+                    unreadChats,
+                    pendingApprovals,
+                },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     // Get notifications for current user with pagination, category filter & search
     static async listNotifications(req, res, next) {
         try {
@@ -56,22 +120,27 @@ class NotificationController {
                     isRead: true,
                 },
             }).catch(() => { });
-            // Also clean up any CHAT_MESSAGE notifications whose conversation has already been seen
+            // Also clean up any CHAT_MESSAGE notifications whose conversation has already been seen (single batched query)
             const memberships = await prisma_1.prisma.conversationMembership.findMany({
                 where: { userId, lastReadAt: { not: null } },
                 select: { conversationId: true, lastReadAt: true },
             });
-            for (const m of memberships) {
-                if (m.lastReadAt) {
-                    await prisma_1.prisma.notification.deleteMany({
-                        where: {
-                            userId,
-                            type: client_1.NotificationType.CHAT_MESSAGE,
-                            link: { contains: m.conversationId },
-                            createdAt: { lte: m.lastReadAt },
-                        },
-                    }).catch(() => { });
-                }
+            const seenConditions = memberships
+                .filter((m) => m.lastReadAt)
+                .map((m) => ({
+                link: { contains: m.conversationId },
+                createdAt: { lte: m.lastReadAt },
+            }));
+            if (seenConditions.length > 0) {
+                await prisma_1.prisma.notification
+                    .deleteMany({
+                    where: {
+                        userId,
+                        type: client_1.NotificationType.CHAT_MESSAGE,
+                        OR: seenConditions,
+                    },
+                })
+                    .catch(() => { });
             }
             const unreadWhere = NotificationController.getUnreadWhere(userId, isSuperAdmin);
             const [notifications, total, unreadCount] = await Promise.all([

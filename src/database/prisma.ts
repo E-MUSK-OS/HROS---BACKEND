@@ -13,9 +13,7 @@ export const prisma =
     log: config.env === 'development' ? ['warn', 'error'] : ['error'],
   });
 
-if (config.env !== 'production') {
-  global.prisma = prisma;
-}
+global.prisma = prisma;
 
 export async function checkDatabaseConnection(): Promise<{ ok: boolean; error?: string }> {
   try {

@@ -33,6 +33,8 @@ const reviewReportSchema = z.object({
 router.use(requireAuth);
 
 router.get('/', ReportController.listReports);
+router.get('/user-summaries', ReportController.getUserSummaries);
+router.get('/user-summaries/:userId', ReportController.getUserReportDetail);
 router.get('/:id', ReportController.getReport);
 router.post('/', validateRequest({ body: submitReportSchema }), ReportController.submitReport);
 router.post('/:id/review', requireAdmin, validateRequest({ body: reviewReportSchema }), ReportController.reviewReport);

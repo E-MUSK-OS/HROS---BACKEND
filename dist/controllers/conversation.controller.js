@@ -12,57 +12,53 @@ class ConversationController {
     static async listConversations(req, res, next) {
         try {
             const userId = req.user.userId;
-            // Find conversations where user is a member or project chat for authorized projects
-            const conversations = await prisma_1.prisma.conversation.findMany({
-                where: {
-                    memberships: {
-                        some: { userId },
+            // Fetch conversations and unread counts in parallel (single grouped query instead of N+1 counts)
+            const [conversations, unreadRows] = await Promise.all([
+                prisma_1.prisma.conversation.findMany({
+                    where: {
+                        memberships: {
+                            some: { userId },
+                        },
                     },
-                },
-                include: {
-                    project: {
-                        select: { id: true, name: true, status: true },
-                    },
-                    memberships: {
-                        include: {
-                            user: {
-                                select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true },
+                    include: {
+                        project: {
+                            select: { id: true, name: true, status: true },
+                        },
+                        memberships: {
+                            include: {
+                                user: {
+                                    select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true },
+                                },
+                            },
+                        },
+                        messages: {
+                            take: 1,
+                            orderBy: { createdAt: 'desc' },
+                            include: {
+                                sender: {
+                                    select: { id: true, fullName: true },
+                                },
                             },
                         },
                     },
-                    messages: {
-                        take: 1,
-                        orderBy: { createdAt: 'desc' },
-                        include: {
-                            sender: {
-                                select: { id: true, fullName: true },
-                            },
-                        },
-                    },
-                },
-                orderBy: { updatedAt: 'desc' },
-            });
-            const conversationsWithUnread = await Promise.all(conversations.map(async (c) => {
-                const userMembership = c.memberships.find((m) => m.userId === userId);
-                const lastRead = userMembership?.lastReadAt;
-                let unreadCount = 0;
-                if (lastRead) {
-                    unreadCount = await prisma_1.prisma.message.count({
-                        where: {
-                            conversationId: c.id,
-                            senderId: { not: userId },
-                            createdAt: { gt: lastRead },
-                        },
-                    });
-                }
-                else {
-                    unreadCount = await prisma_1.prisma.message.count({
-                        where: {
-                            conversationId: c.id,
-                            senderId: { not: userId },
-                        },
-                    });
-                }
+                    orderBy: { updatedAt: 'desc' },
+                }),
+                prisma_1.prisma.$queryRaw `
+          SELECT m."conversationId", COUNT(*)::int AS "unreadCount"
+          FROM "Message" m
+          INNER JOIN "ConversationMembership" cm ON cm."conversationId" = m."conversationId"
+          WHERE cm."userId" = ${userId}
+            AND m."senderId" <> ${userId}
+            AND (cm."lastReadAt" IS NULL OR m."createdAt" > cm."lastReadAt")
+          GROUP BY m."conversationId"
+        `,
+            ]);
+            const unreadMap = new Map();
+            for (const row of unreadRows) {
+                unreadMap.set(row.conversationId, Number(row.unreadCount || 0));
+            }
+            const conversationsWithUnread = conversations.map((c) => {
+                const unreadCount = unreadMap.get(c.id) || 0;
                 const otherMembers = c.memberships.filter((m) => m.userId !== userId);
                 const lastMsg = c.messages?.[0];
                 let updatedMessages = c.messages;
@@ -85,7 +81,7 @@ class ConversationController {
                     messages: updatedMessages,
                     unreadCount,
                 };
-            }));
+            });
             const totalUnread = conversationsWithUnread.reduce((acc, curr) => acc + curr.unreadCount, 0);
             res.json({
                 success: true,
@@ -247,23 +243,33 @@ class ConversationController {
                     take: limit,
                 }),
             ]);
-            // Update user's lastReadAt
-            await prisma_1.prisma.conversationMembership.updateMany({
-                where: { conversationId: id, userId },
-                data: { lastReadAt: new Date() },
-            });
-            // Mark unseen messages sent by other participants as seen
-            const updatedSeen = await prisma_1.prisma.message.updateMany({
-                where: {
-                    conversationId: id,
-                    senderId: { not: userId },
-                    isSeen: false,
-                },
-                data: {
-                    isSeen: true,
-                    seenAt: new Date(),
-                },
-            });
+            // Update lastReadAt, mark unseen messages as seen, and clear CHAT_MESSAGE notifications in parallel
+            const [, updatedSeen] = await Promise.all([
+                prisma_1.prisma.conversationMembership.updateMany({
+                    where: { conversationId: id, userId },
+                    data: { lastReadAt: new Date() },
+                }),
+                prisma_1.prisma.message.updateMany({
+                    where: {
+                        conversationId: id,
+                        senderId: { not: userId },
+                        isSeen: false,
+                    },
+                    data: {
+                        isSeen: true,
+                        seenAt: new Date(),
+                    },
+                }),
+                prisma_1.prisma.notification
+                    .deleteMany({
+                    where: {
+                        userId,
+                        type: client_1.NotificationType.CHAT_MESSAGE,
+                        link: { contains: id },
+                    },
+                })
+                    .catch(() => { }),
+            ]);
             if (updatedSeen.count > 0) {
                 socket_service_1.SocketService.broadcastToConversation(id, 'messages_seen', {
                     conversationId: id,
@@ -271,14 +277,6 @@ class ConversationController {
                     seenAt: new Date(),
                 });
             }
-            // Automatically delete CHAT_MESSAGE notifications for this conversation since the user is in the chat viewing messages
-            await prisma_1.prisma.notification.deleteMany({
-                where: {
-                    userId,
-                    type: client_1.NotificationType.CHAT_MESSAGE,
-                    link: { contains: id },
-                },
-            }).catch(() => { });
             // Recalculate unread notification count and broadcast
             const unreadCount = await prisma_1.prisma.notification.count({
                 where: { userId, isRead: false },

@@ -10,6 +10,7 @@ router.get('/push/public-key', NotificationController.getVapidPublicKey);
 router.use(requireAuth);
 
 // Notification retrieval & status
+router.get('/badges', NotificationController.getBadgeCounts);
 router.get('/', NotificationController.listNotifications);
 router.patch('/:id/read', NotificationController.markAsRead);
 router.post('/read-all', NotificationController.markAllAsRead);

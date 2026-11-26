@@ -8,6 +8,7 @@ const router = (0, express_1.Router)();
 router.get('/push/public-key', notification_controller_1.NotificationController.getVapidPublicKey);
 router.use(auth_middleware_1.requireAuth);
 // Notification retrieval & status
+router.get('/badges', notification_controller_1.NotificationController.getBadgeCounts);
 router.get('/', notification_controller_1.NotificationController.listNotifications);
 router.patch('/:id/read', notification_controller_1.NotificationController.markAsRead);
 router.post('/read-all', notification_controller_1.NotificationController.markAllAsRead);

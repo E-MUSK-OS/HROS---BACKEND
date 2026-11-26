@@ -33,6 +33,7 @@ exports.app.use((0, cors_1.default)({
         return callback(new Error(`CORS blocked for origin: ${origin}`));
     },
     credentials: true,
+    maxAge: 86400, // Cache CORS preflight responses for 24 hours
 }));
 // Response compression for high-throughput fast data loading
 exports.app.use((0, compression_1.default)());

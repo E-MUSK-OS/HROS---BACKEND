@@ -3,7 +3,7 @@ import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
-import { ReportStatus, TaskStatus, Role, NotificationType } from '@prisma/client';
+import { ReportStatus, TaskStatus, TaskPriority, Role, NotificationType, AccountStatus } from '@prisma/client';
 
 export class ReportController {
   // List reports (Company Admin sees company reports; User sees reports they submitted)
@@ -398,6 +398,377 @@ export class ReportController {
       res.json({
         success: true,
         data: { report: updatedReport },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // List users with task summary counts for the Reports directory
+  static async getUserSummaries(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const user = req.user!;
+      const rawSearch = req.query.search as string | undefined;
+      const search = rawSearch && rawSearch !== 'undefined' ? rawSearch.trim() : '';
+      const department = req.query.department as string | undefined;
+
+      const andConditions: any[] = [
+        { status: { not: AccountStatus.SUSPENDED } },
+        { role: Role.USER },
+      ];
+
+      if (!user.isSuperAdmin) {
+        if (user.role === Role.ADMIN) {
+          andConditions.push({ adminId: user.userId });
+        } else {
+          andConditions.push({ id: user.userId });
+        }
+      } else {
+        andConditions.push({ isSuperAdmin: false });
+      }
+
+      if (department && department !== 'undefined' && department !== 'ALL' && department.trim()) {
+        andConditions.push({ department: department.trim() });
+      }
+
+      if (search) {
+        andConditions.push({
+          OR: [
+            { fullName: { contains: search, mode: 'insensitive' } },
+            { email: { contains: search, mode: 'insensitive' } },
+            { userCode: { contains: search, mode: 'insensitive' } },
+            { department: { contains: search, mode: 'insensitive' } },
+            { jobTitle: { contains: search, mode: 'insensitive' } },
+          ],
+        });
+      }
+
+      const rawUsers = await prisma.user.findMany({
+        where: { AND: andConditions },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          userCode: true,
+          role: true,
+          status: true,
+          department: true,
+          jobTitle: true,
+          avatarUrl: true,
+          createdAt: true,
+          assignedTasks: {
+            select: {
+              id: true,
+              status: true,
+              dueDate: true,
+            },
+          },
+          submittedReports: {
+            where: {
+              status: { in: [ReportStatus.SUBMITTED, ReportStatus.UNDER_REVIEW] },
+            },
+            select: { id: true },
+          },
+          _count: {
+            select: {
+              submittedReports: true,
+            },
+          },
+        },
+        orderBy: { fullName: 'asc' },
+      });
+
+      const now = new Date();
+      const users = rawUsers.map((u) => {
+        const tasks = u.assignedTasks || [];
+        const total = tasks.length;
+        let completed = 0;
+        let inProgress = 0;
+        let todo = 0;
+        let inReview = 0;
+        let blocked = 0;
+        let overdue = 0;
+        let due = 0;
+
+        for (const t of tasks) {
+          if (t.status === TaskStatus.COMPLETED) {
+            completed++;
+          } else if (t.status === TaskStatus.IN_PROGRESS) {
+            inProgress++;
+          } else if (t.status === TaskStatus.TODO) {
+            todo++;
+          } else if (t.status === TaskStatus.IN_REVIEW) {
+            inReview++;
+          } else if (t.status === TaskStatus.BLOCKED) {
+            blocked++;
+          }
+
+          if (t.status !== TaskStatus.COMPLETED && t.status !== TaskStatus.CANCELLED && t.dueDate) {
+            if (new Date(t.dueDate) < now) {
+              overdue++;
+            } else {
+              due++;
+            }
+          }
+        }
+
+        const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+        return {
+          id: u.id,
+          fullName: u.fullName,
+          email: u.email,
+          userCode: u.userCode,
+          role: u.role,
+          status: u.status,
+          department: u.department,
+          jobTitle: u.jobTitle,
+          avatarUrl: u.avatarUrl,
+          createdAt: u.createdAt,
+          reportCount: u._count.submittedReports,
+          pendingReportCount: u.submittedReports.length,
+          taskStats: {
+            total,
+            completed,
+            inProgress,
+            todo,
+            inReview,
+            blocked,
+            due,
+            overdue,
+            completionRate,
+          },
+        };
+      });
+
+      const departments = Array.from(
+        new Set(users.map((u) => u.department?.trim()).filter((d): d is string => Boolean(d)))
+      ).sort();
+
+      res.json({
+        success: true,
+        data: { users, departments },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Detailed task & performance report for a specific user
+  static async getUserReportDetail(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const user = req.user!;
+      const userId = req.params.userId as string;
+
+      const targetUser = await prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          userCode: true,
+          role: true,
+          status: true,
+          department: true,
+          jobTitle: true,
+          phone: true,
+          avatarUrl: true,
+          adminId: true,
+          createdAt: true,
+        },
+      });
+
+      if (!targetUser) {
+        res.status(404).json({ success: false, error: { message: 'User not found' } });
+        return;
+      }
+
+      // Company authorization check
+      if (!user.isSuperAdmin) {
+        if (user.role === Role.ADMIN) {
+          const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId;
+          if (!belongs) {
+            res.status(403).json({ success: false, error: { message: 'Access denied.' } });
+            return;
+          }
+        } else if (targetUser.id !== user.userId) {
+          res.status(403).json({ success: false, error: { message: 'Access denied.' } });
+          return;
+        }
+      }
+
+      const [tasks, reports] = await Promise.all([
+        prisma.task.findMany({
+          where: { assigneeId: userId },
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            status: true,
+            priority: true,
+            progress: true,
+            startDate: true,
+            dueDate: true,
+            completedAt: true,
+            createdAt: true,
+            updatedAt: true,
+            project: {
+              select: { id: true, name: true },
+            },
+            attachments: true,
+          },
+          orderBy: { updatedAt: 'desc' },
+        }),
+        prisma.report.findMany({
+          where: { submitterId: userId },
+          include: {
+            task: {
+              select: { id: true, title: true, project: { select: { id: true, name: true } } },
+            },
+            reviewer: {
+              select: { id: true, fullName: true },
+            },
+            evidence: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+
+      const now = new Date();
+      const startOfDay = new Date(now);
+      startOfDay.setHours(0, 0, 0, 0);
+      const endOfDay = new Date(now);
+      endOfDay.setHours(23, 59, 59, 999);
+
+      const statusDistribution: Record<string, number> = {
+        TODO: 0,
+        IN_PROGRESS: 0,
+        IN_REVIEW: 0,
+        BLOCKED: 0,
+        COMPLETED: 0,
+        CANCELLED: 0,
+      };
+
+      const priorityDistribution: Record<string, number> = {
+        LOW: 0,
+        MEDIUM: 0,
+        HIGH: 0,
+        URGENT: 0,
+      };
+
+      let dueTasks = 0;
+      let dueTodayTasks = 0;
+      let overdueTasks = 0;
+      let onTimeCompleted = 0;
+
+      for (const t of tasks) {
+        if (statusDistribution[t.status] !== undefined) {
+          statusDistribution[t.status]++;
+        }
+        if (priorityDistribution[t.priority] !== undefined) {
+          priorityDistribution[t.priority]++;
+        }
+
+        const isActive = t.status !== TaskStatus.COMPLETED && t.status !== TaskStatus.CANCELLED;
+        if (isActive && t.dueDate) {
+          const due = new Date(t.dueDate);
+          if (due < now) {
+            overdueTasks++;
+          } else {
+            dueTasks++;
+            if (due >= startOfDay && due <= endOfDay) {
+              dueTodayTasks++;
+            }
+          }
+        }
+
+        if (t.status === TaskStatus.COMPLETED) {
+          if (!t.dueDate || (t.completedAt && new Date(t.completedAt) <= new Date(t.dueDate))) {
+            onTimeCompleted++;
+          }
+        }
+      }
+
+      const totalTasks = tasks.length;
+      const completedTasks = statusDistribution.COMPLETED;
+      const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+      const onTimeRate = completedTasks > 0 ? Math.round((onTimeCompleted / completedTasks) * 100) : 0;
+
+      // Build last 6 months trend
+      const monthlyTrend: Array<{
+        key: string;
+        label: string;
+        assigned: number;
+        completed: number;
+        overdue: number;
+      }> = [];
+
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const label = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+        monthlyTrend.push({ key, label, assigned: 0, completed: 0, overdue: 0 });
+      }
+
+      const trendMap = new Map(monthlyTrend.map((m) => [m.key, m]));
+      for (const t of tasks) {
+        const createdKey = `${new Date(t.createdAt).getFullYear()}-${String(new Date(t.createdAt).getMonth() + 1).padStart(2, '0')}`;
+        const createdBucket = trendMap.get(createdKey);
+        if (createdBucket) createdBucket.assigned++;
+
+        if (t.status === TaskStatus.COMPLETED && t.completedAt) {
+          const compKey = `${new Date(t.completedAt).getFullYear()}-${String(new Date(t.completedAt).getMonth() + 1).padStart(2, '0')}`;
+          const compBucket = trendMap.get(compKey);
+          if (compBucket) compBucket.completed++;
+        }
+
+        const isActiveOverdue =
+          t.status !== TaskStatus.COMPLETED &&
+          t.status !== TaskStatus.CANCELLED &&
+          t.dueDate &&
+          new Date(t.dueDate) < now;
+
+        const isCompletedOverdue = (() => {
+          if (t.status !== TaskStatus.COMPLETED || !t.dueDate) return false;
+          const done = new Date(t.completedAt || t.updatedAt);
+          const due = new Date(t.dueDate);
+          const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate()).getTime();
+          const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+          return doneDay > dueDay;
+        })();
+
+        if ((isActiveOverdue || isCompletedOverdue) && t.dueDate) {
+          const dueKey = `${new Date(t.dueDate).getFullYear()}-${String(new Date(t.dueDate).getMonth() + 1).padStart(2, '0')}`;
+          const dueBucket = trendMap.get(dueKey);
+          if (dueBucket) dueBucket.overdue++;
+        }
+      }
+
+      res.json({
+        success: true,
+        data: {
+          user: targetUser,
+          metrics: {
+            totalTasks,
+            completedTasks,
+            inProgressTasks: statusDistribution.IN_PROGRESS,
+            todoTasks: statusDistribution.TODO,
+            inReviewTasks: statusDistribution.IN_REVIEW,
+            blockedTasks: statusDistribution.BLOCKED,
+            cancelledTasks: statusDistribution.CANCELLED,
+            dueTasks,
+            dueTodayTasks,
+            overdueTasks,
+            completionRate,
+            onTimeRate,
+            totalReports: reports.length,
+          },
+          statusDistribution,
+          priorityDistribution,
+          monthlyTrend,
+          tasks,
+          reports,
+        },
       });
     } catch (error) {
       next(error);

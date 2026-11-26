@@ -28,6 +28,8 @@ const reviewReportSchema = zod_1.z.object({
 });
 router.use(auth_middleware_1.requireAuth);
 router.get('/', report_controller_1.ReportController.listReports);
+router.get('/user-summaries', report_controller_1.ReportController.getUserSummaries);
+router.get('/user-summaries/:userId', report_controller_1.ReportController.getUserReportDetail);
 router.get('/:id', report_controller_1.ReportController.getReport);
 router.post('/', (0, validation_middleware_1.validateRequest)({ body: submitReportSchema }), report_controller_1.ReportController.submitReport);
 router.post('/:id/review', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: reviewReportSchema }), report_controller_1.ReportController.reviewReport);

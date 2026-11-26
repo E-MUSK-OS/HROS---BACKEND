@@ -52,7 +52,7 @@ class AnalyticsController {
                         { task: { project: { creatorId: adminId } } },
                     ],
                 };
-            const [totalActiveUsers, pendingInvitations, activeProjects, totalTasks, overdueTasks, tasksDueToday, pendingReports, statusDistributionRaw, priorityDistributionRaw, topMembers,] = await Promise.all([
+            const [totalActiveUsers, pendingInvitations, activeProjects, totalTasks, overdueTasks, tasksDueToday, pendingReports, statusDistributionRaw, priorityDistributionRaw, topMembers, birthdays,] = await Promise.all([
                 prisma_1.prisma.user.count({ where: userWhere }),
                 prisma_1.prisma.invitation.count({ where: invitationWhere }),
                 prisma_1.prisma.project.count({ where: projectWhere }),
@@ -100,6 +100,12 @@ class AnalyticsController {
                     },
                     take: 6,
                 }),
+                AnalyticsController.getWorkspaceBirthdays({
+                    adminId: isSuper ? undefined : adminId,
+                    isSuperAdmin: isSuper,
+                    currentUserId: user.userId,
+                    isCurrentUserAdmin: true,
+                }),
             ]);
             // Map grouped task distributions
             const statusMap = {};
@@ -120,12 +126,6 @@ class AnalyticsController {
             const medPriority = priorityMap[client_1.TaskPriority.MEDIUM] || 0;
             const highPriority = priorityMap[client_1.TaskPriority.HIGH] || 0;
             const urgentPriority = priorityMap[client_1.TaskPriority.URGENT] || 0;
-            const birthdays = await AnalyticsController.getWorkspaceBirthdays({
-                adminId: isSuper ? undefined : adminId,
-                isSuperAdmin: isSuper,
-                currentUserId: user.userId,
-                isCurrentUserAdmin: true,
-            });
             res.json({
                 success: true,
                 data: {
@@ -229,11 +229,6 @@ class AnalyticsController {
                     take: 5,
                 }),
             ]);
-            // Resolve user workspace boundary for isolation
-            const currentUserRecord = await prisma_1.prisma.user.findUnique({
-                where: { id: userId },
-                select: { adminId: true, role: true },
-            });
             // Birthday celebrations are restricted to Sub Admin panel only
             const birthdays = {
                 today: [],

@@ -8,9 +8,7 @@ exports.prisma = global.prisma ||
     new client_1.PrismaClient({
         log: config_1.config.env === 'development' ? ['warn', 'error'] : ['error'],
     });
-if (config_1.config.env !== 'production') {
-    global.prisma = exports.prisma;
-}
+global.prisma = exports.prisma;
 async function checkDatabaseConnection() {
     try {
         await exports.prisma.$queryRaw `SELECT 1`;

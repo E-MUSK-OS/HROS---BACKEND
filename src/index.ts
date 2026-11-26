@@ -33,6 +33,7 @@ app.use(
       return callback(new Error(`CORS blocked for origin: ${origin}`));
     },
     credentials: true,
+    maxAge: 86400, // Cache CORS preflight responses for 24 hours
   })
 );
 
