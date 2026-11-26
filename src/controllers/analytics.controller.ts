@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
-import { TaskStatus, TaskPriority, ProjectStatus, ReportStatus, AccountStatus, Role } from '@prisma/client';
+import { TaskStatus, TaskPriority, ProjectStatus, ReportStatus, AccountStatus, Role, LeaveStatus } from '@prisma/client';
 
 export class AnalyticsController {
   // Admin Dashboard summary metrics (scoped to the Company Admin's workspace)
@@ -15,6 +15,12 @@ export class AnalyticsController {
       startOfDay.setHours(0, 0, 0, 0);
       const endOfDay = new Date();
       endOfDay.setHours(23, 59, 59, 999);
+      const twoDaysFromNowEnd = new Date(now);
+      twoDaysFromNowEnd.setDate(twoDaysFromNowEnd.getDate() + 2);
+      twoDaysFromNowEnd.setHours(23, 59, 59, 999);
+      // 12-hour timezone buffer so local-midnight ISO dates (e.g. IST +05:30 -> 18:30Z) are not missed on UTC servers
+      const leaveWindowStart = new Date(startOfDay.getTime() - 12 * 60 * 60 * 1000);
+      const leaveWindowEnd = new Date(twoDaysFromNowEnd.getTime() + 12 * 60 * 60 * 1000);
 
       // Scopes for company data isolation
       const userWhere: any = isSuper
@@ -68,6 +74,7 @@ export class AnalyticsController {
         priorityDistributionRaw,
         topMembers,
         birthdays,
+        upcomingHolidays,
       ] = await Promise.all([
         prisma.user.count({ where: userWhere }),
         prisma.invitation.count({ where: invitationWhere }),
@@ -121,6 +128,33 @@ export class AnalyticsController {
           isSuperAdmin: isSuper,
           currentUserId: user.userId,
           isCurrentUserAdmin: true,
+        }),
+        prisma.leaveRequest.findMany({
+          where: {
+            status: { in: [LeaveStatus.APPROVED, LeaveStatus.PENDING] },
+            startDate: { lte: leaveWindowEnd },
+            endDate: { gte: leaveWindowStart },
+            ...(isSuper ? {} : { user: { adminId } }),
+          },
+          select: {
+            id: true,
+            userId: true,
+            applicantName: true,
+            leaveType: true,
+            status: true,
+            startDate: true,
+            endDate: true,
+            user: {
+              select: {
+                id: true,
+                fullName: true,
+                avatarUrl: true,
+                department: true,
+                jobTitle: true,
+              },
+            },
+          },
+          orderBy: { startDate: 'asc' },
         }),
       ]);
 
@@ -182,6 +216,7 @@ export class AnalyticsController {
             taskCount: m._count.assignedTasks,
           })),
           birthdays,
+          upcomingHolidays,
         },
       });
     } catch (error) {
