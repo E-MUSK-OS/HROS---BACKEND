@@ -155,7 +155,10 @@ model User {
   isSuperAdmin            Boolean        @default(false)
   userCode                String?        @unique
   userCodePrefix          String?
+  deviceEmployeeId        String?        @db.VarChar(50)
   isDeleted               Boolean        @default(false)
+  basicSalary             Float          @default(0)
+  dailyHours              Float          @default(8)
   adminId                 String?
   admin                   User?          @relation("AdminManagedUsers", fields: [adminId], references: [id])
   managedUsers            User[]         @relation("AdminManagedUsers")
@@ -188,11 +191,13 @@ model User {
   messageReactions        MessageReaction[]
   deletedMessages         MessageDeletedForUser[]
   departments             Department[]   @relation("AdminDepartments")
+  salaryRecords           SalaryRecord[]
 
   @@index([email])
   @@index([role])
   @@index([status])
   @@index([userCode])
+  @@index([deviceEmployeeId])
 }
 
 model WorkspaceSettings {
@@ -214,6 +219,7 @@ model Invitation {
   department    String?
   jobTitle      String?
   userCode      String?
+  deviceEmployeeId String?       @db.VarChar(50)
   status        InvitationStatus @default(PENDING)
   expiresAt     DateTime
   acceptedAt    DateTime?
@@ -226,6 +232,7 @@ model Invitation {
   @@index([tokenHash])
   @@index([status])
   @@index([userCode])
+  @@index([deviceEmployeeId])
 }
 
 model Project {
@@ -692,4 +699,99 @@ model Department {
   @@unique([adminId, name])
   @@index([adminId])
 }
+
+model SalaryRecord {
+  id             String    @id @default(uuid())
+  userId         String
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  adminId        String?
+  month          Int
+  year           Int
+  basicSalary    Float     @default(0)
+  dailyHours     Float     @default(8)
+  monthlyHours   Float     @default(240)
+  perHourRate    Float     @default(0)
+  overtimeHours  Float     @default(0)
+  overtimePay    Float     @default(0)
+  fullLeaveDays  Float     @default(0)
+  halfDays       Float     @default(0)
+  lessHours      Float     @default(0)
+  otherDeduction Float     @default(0)
+  totalDeduction Float     @default(0)
+  bonus          Float     @default(0)
+  netSalary      Float     @default(0)
+  status         String    @default("PENDING")
+  remarks        String?
+  paidAt         DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([userId, month, year])
+  @@index([userId])
+  @@index([adminId])
+  @@index([year, month])
+}
+
+model AttendanceImportBatch {
+  id                    String   @id @default(uuid())
+  companyAdminId        String
+  uploadedById          String
+  fileName              String
+  fileHash              String
+  month                 Int
+  year                  Int
+  totalEmployeesInSheet Int      @default(0)
+  matchedEmployeesCount Int      @default(0)
+  unmatchedEmployeesCount Int    @default(0)
+  totalRecordsCount     Int      @default(0)
+  manualPunchCount      Int      @default(0)
+  flaggedRowsCount      Int      @default(0)
+  totalWorkedMinutes    Int      @default(0)
+  totalOvertimeMinutes  Int      @default(0)
+  status                String   @default("COMMITTED")
+  summaryJson           Json?
+  createdAt             DateTime @default(now())
+
+  @@index([companyAdminId])
+  @@index([fileHash])
+  @@index([year, month])
+}
+
+model AttendanceRecord {
+  id                    String   @id @default(uuid())
+  companyAdminId        String
+  userId                String
+  batchId               String
+  deviceEmployeeId      String   @db.VarChar(50)
+  attendanceDate        String
+  month                 Int
+  year                  Int
+  shift                 String?
+  inTime                String?
+  inDevice              String?
+  outTime               String?
+  outDevice             String?
+  totalMinutes          Int      @default(0)
+  totalHrsFormatted     String?
+  overtimeMinutes       Int      @default(0)
+  overtimeHrsFormatted  String?
+  rawStatus             String
+  normalizedStatus      String
+  isManualPunch         Boolean  @default(false)
+  manualPunchFields     Json?
+  missingInPunch        Boolean  @default(false)
+  missingOutPunch       Boolean  @default(false)
+  punchEventsJson       Json?
+  rowCountForDate       Int      @default(1)
+  needsReview           Boolean  @default(false)
+  reviewReason          String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([userId, attendanceDate])
+  @@index([companyAdminId])
+  @@index([userId, year, month])
+  @@index([deviceEmployeeId])
+}
+
 

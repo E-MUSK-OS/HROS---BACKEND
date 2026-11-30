@@ -9,6 +9,7 @@ const socket_service_1 = require("../services/socket.service");
 const notification_service_1 = require("../services/notification.service");
 const config_1 = require("../config");
 const userCode_service_1 = require("../services/userCode.service");
+const ensureAttendanceSchema_1 = require("../database/ensureAttendanceSchema");
 const client_1 = require("@prisma/client");
 class InvitationController {
     // Admin: Get next sequential User Code preview (e.g. KAPIL-02)
@@ -29,8 +30,17 @@ class InvitationController {
     // Admin: Send employee invitation
     static async createInvitation(req, res, next) {
         try {
-            const { email, department, jobTitle, userCode: customUserCode } = req.body;
+            await (0, ensureAttendanceSchema_1.ensureAttendanceSchema)();
+            const { email, department, jobTitle, userCode: customUserCode, deviceEmployeeId: rawDeviceEmployeeId } = req.body;
             const normalizedEmail = email.toLowerCase().trim();
+            const normalizedDeviceEmployeeId = (0, ensureAttendanceSchema_1.normalizeDeviceEmployeeId)(rawDeviceEmployeeId);
+            if (normalizedDeviceEmployeeId && normalizedDeviceEmployeeId.length > 50) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Employee ID cannot exceed 50 characters.' },
+                });
+                return;
+            }
             // Validate required fields
             if (!department || !department.trim()) {
                 res.status(400).json({
@@ -107,6 +117,38 @@ class InvitationController {
                 const adminId = req.user?.userId || '';
                 finalUserCode = await userCode_service_1.UserCodeService.getNextUserCodeForAdmin(adminId);
             }
+            // Validate company-scoped uniqueness of punching machine Employee ID
+            if (normalizedDeviceEmployeeId) {
+                const existingUserWithDeviceId = await prisma_1.prisma.$queryRawUnsafe(`SELECT "id", "fullName" FROM "User"
+           WHERE COALESCE("adminId", "id") = $1
+             AND "deviceEmployeeId" = $2
+             AND "isDeleted" = false
+           LIMIT 1`, adminId, normalizedDeviceEmployeeId);
+                if (existingUserWithDeviceId.length > 0) {
+                    res.status(400).json({
+                        success: false,
+                        error: {
+                            message: `Employee ID "${normalizedDeviceEmployeeId}" is already assigned to ${existingUserWithDeviceId[0].fullName} in your company.`,
+                        },
+                    });
+                    return;
+                }
+                const existingInviteWithDeviceId = await prisma_1.prisma.$queryRawUnsafe(`SELECT "id", "email" FROM "Invitation"
+           WHERE "invitedById" = $1
+             AND "deviceEmployeeId" = $2
+             AND "status" = 'PENDING'
+             AND "expiresAt" > NOW()
+           LIMIT 1`, adminId, normalizedDeviceEmployeeId);
+                if (existingInviteWithDeviceId.length > 0) {
+                    res.status(400).json({
+                        success: false,
+                        error: {
+                            message: `Employee ID "${normalizedDeviceEmployeeId}" is already reserved by a pending invitation for ${existingInviteWithDeviceId[0].email}.`,
+                        },
+                    });
+                    return;
+                }
+            }
             const invitation = await prisma_1.prisma.invitation.create({
                 data: {
                     email: normalizedEmail,
@@ -120,6 +162,9 @@ class InvitationController {
                     invitedById: req.user.userId,
                 },
             });
+            if (normalizedDeviceEmployeeId) {
+                await prisma_1.prisma.$executeRawUnsafe(`UPDATE "Invitation" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`, normalizedDeviceEmployeeId, invitation.id);
+            }
             // Send email
             const emailResult = await email_service_1.EmailService.sendWorkspaceInvitation({
                 to: normalizedEmail,
@@ -150,6 +195,7 @@ class InvitationController {
                         id: invitation.id,
                         email: invitation.email,
                         userCode: invitation.userCode,
+                        deviceEmployeeId: normalizedDeviceEmployeeId,
                         department: invitation.department,
                         jobTitle: invitation.jobTitle,
                         status: invitation.status,
@@ -172,6 +218,7 @@ class InvitationController {
     // Admin: List all invitations with search, status filter, and pagination
     static async listInvitations(req, res, next) {
         try {
+            await (0, ensureAttendanceSchema_1.ensureAttendanceSchema)();
             const user = req.user;
             const page = parseInt(req.query.page) || 1;
             const limit = parseInt(req.query.limit) || 20;
@@ -220,10 +267,19 @@ class InvitationController {
                     take: limit,
                 }),
             ]);
+            const invIds = invitations.map((i) => i.id);
+            const deviceRows = invIds.length > 0
+                ? await prisma_1.prisma.$queryRawUnsafe(`SELECT "id", "deviceEmployeeId" FROM "Invitation" WHERE "id" = ANY($1::text[])`, invIds)
+                : [];
+            const deviceMap = new Map(deviceRows.map((r) => [r.id, r.deviceEmployeeId]));
+            const enrichedInvitations = invitations.map((inv) => ({
+                ...inv,
+                deviceEmployeeId: deviceMap.get(inv.id) ?? null,
+            }));
             res.json({
                 success: true,
                 data: {
-                    invitations,
+                    invitations: enrichedInvitations,
                     pagination: {
                         page,
                         limit,
@@ -487,6 +543,7 @@ class InvitationController {
     // Public: Complete registration and accept invitation
     static async acceptInvitation(req, res, next) {
         try {
+            await (0, ensureAttendanceSchema_1.ensureAttendanceSchema)();
             const { token, fullName, password, phone, department, jobTitle, timezone, dateOfBirth } = req.body;
             if (!token || !fullName || !password) {
                 res.status(400).json({
@@ -576,6 +633,8 @@ class InvitationController {
             const cleanPhone = digits;
             // Determine userCode: prefer invitation.userCode, or generate next sequential code
             const userCodeToAssign = invitation.userCode || (await userCode_service_1.UserCodeService.getNextUserCode());
+            const invDeviceRows = await prisma_1.prisma.$queryRawUnsafe(`SELECT "deviceEmployeeId" FROM "Invitation" WHERE "id" = $1 LIMIT 1`, invitation.id);
+            const deviceEmployeeIdToAssign = (0, ensureAttendanceSchema_1.normalizeDeviceEmployeeId)(invDeviceRows[0]?.deviceEmployeeId);
             // Transactional: Create User with USER role, mark invitation ACCEPTED
             const [newUser] = await prisma_1.prisma.$transaction([
                 prisma_1.prisma.user.create({
@@ -604,6 +663,9 @@ class InvitationController {
                     },
                 }),
             ]);
+            if (deviceEmployeeIdToAssign) {
+                await prisma_1.prisma.$executeRawUnsafe(`UPDATE "User" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`, deviceEmployeeIdToAssign, newUser.id);
+            }
             const authToken = auth_service_1.AuthService.generateToken({
                 userId: newUser.id,
                 email: newUser.email,

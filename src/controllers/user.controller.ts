@@ -4,9 +4,22 @@ import { AuditService } from '../services/audit.service';
 import { UserCodeService } from '../services/userCode.service';
 import { AccountStatus, Role, ConversationType } from '@prisma/client';
 import { TokenPayload } from '../services/auth.service';
+import { ensureAttendanceSchema, normalizeDeviceEmployeeId } from '../database/ensureAttendanceSchema';
 
 export interface AuthenticatedRequest extends Request {
   user?: TokenPayload;
+}
+
+let userSalaryColsReady = false;
+async function ensureUserSalaryColumns(): Promise<void> {
+  if (userSalaryColsReady) return;
+  await prisma.$executeRawUnsafe(`
+    ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "basicSalary" DOUBLE PRECISION NOT NULL DEFAULT 0;
+  `);
+  await prisma.$executeRawUnsafe(`
+    ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "dailyHours" DOUBLE PRECISION NOT NULL DEFAULT 8;
+  `);
+  userSalaryColsReady = true;
 }
 
 export class UserController {
@@ -14,6 +27,8 @@ export class UserController {
   // Scoped strictly to the Company Admin's company (or all if Master Admin)
   static async listMembers(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureUserSalaryColumns();
+      await ensureAttendanceSchema();
       const user = req.user!;
       const page = parseInt(req.query.page as string) || 1;
       const limit = parseInt(req.query.limit as string) || 20;
@@ -94,10 +109,29 @@ export class UserController {
         }),
       ]);
 
+      const memberIds = members.map((m) => m.id);
+      const salaryRows =
+        memberIds.length > 0
+          ? await prisma.$queryRawUnsafe<Array<{ id: string; basicSalary: number; dailyHours: number; deviceEmployeeId: string | null }>>(
+              `SELECT "id", "basicSalary", "dailyHours", "deviceEmployeeId" FROM "User" WHERE "id" = ANY($1::text[])`,
+              memberIds
+            )
+          : [];
+      const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
+      const enrichedMembers = members.map((m) => {
+        const s = salaryMap.get(m.id);
+        return {
+          ...m,
+          basicSalary: s ? Number(s.basicSalary) || 0 : 0,
+          dailyHours: s ? Number(s.dailyHours) || 8 : 8,
+          deviceEmployeeId: s?.deviceEmployeeId ?? null,
+        };
+      });
+
       res.json({
         success: true,
         data: {
-          members,
+          members: enrichedMembers,
           pagination: {
             page,
             limit,
@@ -114,6 +148,7 @@ export class UserController {
   // Get specific team member profile
   static async getMember(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureAttendanceSchema();
       const id = req.params.id as string;
       const user = req.user!;
 
@@ -191,9 +226,19 @@ export class UserController {
         }
       }
 
+      const extraRows = await prisma.$queryRawUnsafe<Array<{ deviceEmployeeId: string | null }>>(
+        `SELECT "deviceEmployeeId" FROM "User" WHERE "id" = $1 LIMIT 1`,
+        targetUser.id
+      );
+
       res.json({
         success: true,
-        data: { user: targetUser },
+        data: {
+          user: {
+            ...targetUser,
+            deviceEmployeeId: extraRows[0]?.deviceEmployeeId ?? null,
+          },
+        },
       });
     } catch (error) {
       next(error);
@@ -492,10 +537,12 @@ export class UserController {
   // Admin / Sub Admin: Update managed member's role, department, and job title
   static async updateMember(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureUserSalaryColumns();
+      await ensureAttendanceSchema();
       const id = req.params.id as string;
       const operator = req.user!;
       const adminId = operator.userId;
-      const { role, department, jobTitle } = req.body;
+      const { role, department, jobTitle, basicSalary, dailyHours, deviceEmployeeId } = req.body;
 
       const targetUser = await prisma.user.findUnique({
         where: { id },
@@ -540,6 +587,62 @@ export class UserController {
         }
       }
 
+      // Validate company-scoped uniqueness of punching machine Employee ID if provided
+      const hasDeviceIdField = deviceEmployeeId !== undefined;
+      const normalizedDeviceEmployeeId = hasDeviceIdField ? normalizeDeviceEmployeeId(deviceEmployeeId) : undefined;
+      const companyAdminId = targetUser.adminId || targetUser.id;
+
+      if (hasDeviceIdField && normalizedDeviceEmployeeId) {
+        if (normalizedDeviceEmployeeId.length > 50) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'Employee ID cannot exceed 50 characters.' },
+          });
+          return;
+        }
+
+        const duplicateUsers = await prisma.$queryRawUnsafe<Array<{ id: string; fullName: string }>>(
+          `SELECT "id", "fullName" FROM "User"
+           WHERE COALESCE("adminId", "id") = $1
+             AND "id" <> $2
+             AND "deviceEmployeeId" = $3
+             AND "isDeleted" = false
+           LIMIT 1`,
+          companyAdminId,
+          id,
+          normalizedDeviceEmployeeId
+        );
+        if (duplicateUsers.length > 0) {
+          res.status(400).json({
+            success: false,
+            error: {
+              message: `Employee ID "${normalizedDeviceEmployeeId}" is already assigned to ${duplicateUsers[0].fullName} in your company.`,
+            },
+          });
+          return;
+        }
+
+        const duplicateInvites = await prisma.$queryRawUnsafe<Array<{ id: string; email: string }>>(
+          `SELECT "id", "email" FROM "Invitation"
+           WHERE "invitedById" = $1
+             AND "deviceEmployeeId" = $2
+             AND "status" = 'PENDING'
+             AND "expiresAt" > NOW()
+           LIMIT 1`,
+          companyAdminId,
+          normalizedDeviceEmployeeId
+        );
+        if (duplicateInvites.length > 0) {
+          res.status(400).json({
+            success: false,
+            error: {
+              message: `Employee ID "${normalizedDeviceEmployeeId}" is already reserved by a pending invitation for ${duplicateInvites[0].email}.`,
+            },
+          });
+          return;
+        }
+      }
+
       const updated = await prisma.user.update({
         where: { id },
         data: {
@@ -559,18 +662,55 @@ export class UserController {
         },
       });
 
+      if (basicSalary !== undefined || dailyHours !== undefined) {
+        const currentSalRows = await prisma.$queryRawUnsafe<Array<{ basicSalary: number; dailyHours: number }>>(
+          `SELECT "basicSalary", "dailyHours" FROM "User" WHERE "id" = $1`,
+          id
+        );
+        const nextBasic =
+          basicSalary !== undefined ? Math.max(0, Number(basicSalary) || 0) : Number(currentSalRows[0]?.basicSalary) || 0;
+        const nextDaily =
+          dailyHours !== undefined ? Math.max(0.5, Number(dailyHours) || 8) : Number(currentSalRows[0]?.dailyHours) || 8;
+
+        await prisma.$executeRawUnsafe(
+          `UPDATE "User" SET "basicSalary" = $1, "dailyHours" = $2, "updatedAt" = NOW() WHERE "id" = $3`,
+          nextBasic,
+          nextDaily,
+          id
+        );
+      }
+
+      if (hasDeviceIdField) {
+        await prisma.$executeRawUnsafe(
+          `UPDATE "User" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+          normalizedDeviceEmployeeId ?? null,
+          id
+        );
+      }
+
       await AuditService.log({
         actorId: adminId,
         action: 'MEMBER_UPDATED_BY_SUB_ADMIN',
         entityType: 'USER',
         entityId: id,
-        metadata: { role, department, jobTitle, targetEmail: targetUser.email },
+        metadata: {
+          role,
+          department,
+          jobTitle,
+          ...(hasDeviceIdField ? { deviceEmployeeId: normalizedDeviceEmployeeId ?? null } : {}),
+          targetEmail: targetUser.email,
+        },
         req,
       });
 
       res.json({
         success: true,
-        data: { user: updated },
+        data: {
+          user: {
+            ...updated,
+            ...(hasDeviceIdField ? { deviceEmployeeId: normalizedDeviceEmployeeId ?? null } : {}),
+          },
+        },
         message: `Member ${updated.fullName} updated successfully.`,
       });
     } catch (error) {

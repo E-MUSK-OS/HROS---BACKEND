@@ -16,6 +16,8 @@ import masterAdminRoutes from './masterAdmin.routes';
 import calendarRoutes from './calendar.routes';
 import leaveRoutes from './leave.routes';
 import departmentRoutes from './department.routes';
+import salaryRoutes from './salary.routes';
+import attendanceImportRoutes from './attendanceImport.routes';
 
 const router = Router();
 
@@ -36,5 +38,7 @@ router.use('/master-admin', masterAdminRoutes);
 router.use('/calendar', calendarRoutes);
 router.use('/leaves', leaveRoutes);
 router.use('/departments', departmentRoutes);
+router.use('/salaries', salaryRoutes);
+router.use('/attendance-import', attendanceImportRoutes);
 
 export default router;

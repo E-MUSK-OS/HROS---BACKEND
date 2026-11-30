@@ -31,6 +31,9 @@ const updateMemberSchema = zod_1.z.object({
     role: zod_1.z.enum(['ADMIN', 'USER']).optional(),
     department: zod_1.z.string().optional().nullable(),
     jobTitle: zod_1.z.string().optional().nullable(),
+    basicSalary: zod_1.z.number().min(0).optional(),
+    dailyHours: zod_1.z.number().min(0.5).max(24).optional(),
+    deviceEmployeeId: zod_1.z.string().max(50).optional().nullable(),
 });
 router.use(auth_middleware_1.requireAuth);
 router.get('/', role_middleware_1.requireAdmin, user_controller_1.UserController.listMembers);

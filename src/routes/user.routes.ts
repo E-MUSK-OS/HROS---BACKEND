@@ -32,6 +32,9 @@ const updateMemberSchema = z.object({
   role: z.enum(['ADMIN', 'USER']).optional(),
   department: z.string().optional().nullable(),
   jobTitle: z.string().optional().nullable(),
+  basicSalary: z.number().min(0).optional(),
+  dailyHours: z.number().min(0.5).max(24).optional(),
+  deviceEmployeeId: z.string().max(50).optional().nullable(),
 });
 
 router.use(requireAuth);

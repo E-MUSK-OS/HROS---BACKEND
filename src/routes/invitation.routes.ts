@@ -13,6 +13,7 @@ const createInvitationSchema = z.object({
   department: z.string().optional(),
   jobTitle: z.string().optional(),
   userCode: z.string().optional(),
+  deviceEmployeeId: z.string().max(50).optional().nullable(),
 });
 
 const validateTokenSchema = z.object({

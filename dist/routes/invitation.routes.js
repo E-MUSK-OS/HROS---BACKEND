@@ -13,6 +13,7 @@ const createInvitationSchema = zod_1.z.object({
     department: zod_1.z.string().optional(),
     jobTitle: zod_1.z.string().optional(),
     userCode: zod_1.z.string().optional(),
+    deviceEmployeeId: zod_1.z.string().max(50).optional().nullable(),
 });
 const validateTokenSchema = zod_1.z.object({
     token: zod_1.z.string().min(10),
