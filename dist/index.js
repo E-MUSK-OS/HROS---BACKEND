@@ -13,12 +13,15 @@ const compression_1 = __importDefault(require("compression"));
 const config_1 = require("./config");
 const routes_1 = __importDefault(require("./routes"));
 const error_middleware_1 = require("./middlewares/error.middleware");
+const rateLimiter_middleware_1 = require("./middlewares/rateLimiter.middleware");
 const socket_service_1 = require("./services/socket.service");
 const scheduler_service_1 = require("./services/scheduler.service");
 const email_service_1 = require("./services/email.service");
 const prisma_1 = require("./database/prisma");
 exports.app = (0, express_1.default)();
 exports.server = http_1.default.createServer(exports.app);
+// Trust first proxy (Render / Vercel / Nginx) so rate limiters see real client IPs
+exports.app.set('trust proxy', 1);
 // Security Headers
 exports.app.use((0, helmet_1.default)({
     contentSecurityPolicy: false, // Managed by Next.js frontend or production reverse proxy
@@ -55,8 +58,8 @@ exports.app.get('/', (_req, res) => {
 exports.app.get('/health', (_req, res) => {
     res.status(200).json({ status: 'healthy', uptime: process.uptime(), timestamp: new Date().toISOString() });
 });
-// Mount REST API
-exports.app.use('/api/v1', routes_1.default);
+// Mount REST API with global rate limiter
+exports.app.use('/api/v1', rateLimiter_middleware_1.apiLimiter, routes_1.default);
 // 404 handler for undefined endpoints
 exports.app.use((req, res) => {
     res.status(404).json({

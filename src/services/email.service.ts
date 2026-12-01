@@ -6,7 +6,7 @@ import { EmailStatus } from '@prisma/client';
 export interface SendEmailOptions {
   to: string;
   subject: string;
-  templateType: 'INVITATION' | 'PASSWORD_RESET' | 'TASK_NOTIFICATION' | 'REPORT_NOTIFICATION' | 'ADMIN_APPROVAL_REQUEST' | 'ADMIN_APPROVAL_GRANTED';
+  templateType: 'INVITATION' | 'PASSWORD_RESET' | 'TASK_NOTIFICATION' | 'REPORT_NOTIFICATION' | 'ADMIN_APPROVAL_REQUEST' | 'ADMIN_APPROVAL_GRANTED' | 'LOGIN_VERIFICATION_OTP';
   html: string;
   text: string;
 }
@@ -458,6 +458,63 @@ Sent by HROS Security & Workspace Governance
       to: params.to,
       subject,
       templateType: 'PASSWORD_RESET',
+      html,
+      text,
+    });
+  }
+
+  static async sendLoginVerificationOtp(params: {
+    to: string;
+    userName: string;
+    otp: string;
+    expiresMinutes?: number;
+  }): Promise<{ accepted: boolean; messageId?: string; error?: string }> {
+    const expiresMinutes = params.expiresMinutes || 10;
+    const subject = `[HROS Security] Login Verification OTP: ${params.otp}`;
+
+    const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${subject}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
+    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 14px 0; }
+    p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
+    .otp-container { text-align: center; margin: 28px 0; padding: 24px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; }
+    .otp-code { display: inline-block; background-color: #052659; color: #FFFFFF; font-size: 38px; font-weight: 900; letter-spacing: 12px; padding: 14px 28px 14px 40px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; box-shadow: 0 6px 18px rgba(5, 38, 89, 0.25); }
+    .otp-label { font-size: 11px; text-transform: uppercase; font-weight: 800; color: #5483B3; letter-spacing: 2px; margin-bottom: 12px; }
+    .expiry { font-size: 13px; color: #1E4D7B; margin-top: 14px; font-weight: 600; }
+    .notice { background: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 10px; padding: 14px; font-size: 13px; color: #1E4D7B; margin-top: 24px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Login Security Verification</h1>
+    <p>Hello <strong>${params.userName}</strong>,</p>
+    <p>Because your account (<span style="color:#052659; font-weight:600;">${params.to}</span>) recently experienced multiple failed login attempts, please enter this one-time verification code to complete your sign-in:</p>
+    <div class="otp-container">
+      <div class="otp-label">Your 6-Digit Login OTP</div>
+      <div class="otp-code">${params.otp}</div>
+      <div class="expiry">Valid for ${expiresMinutes} minutes</div>
+    </div>
+    <div class="notice">
+      <strong>Security Notice:</strong> If you did not attempt to sign in, please reset your password immediately or contact your workspace administrator.
+    </div>
+  </div>
+</body>
+</html>
+    `.trim();
+
+    const text = `HROS Login Security Verification\n\nHello ${params.userName},\n\nUse this 6-digit OTP to complete your login: ${params.otp}\nValid for ${expiresMinutes} minutes.`.trim();
+
+    return this.sendEmail({
+      to: params.to,
+      subject,
+      templateType: 'LOGIN_VERIFICATION_OTP',
       html,
       text,
     });

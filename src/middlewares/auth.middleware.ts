@@ -69,17 +69,34 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     let user = cached && (Date.now() - cached.cachedAt < CACHE_TTL_MS) ? cached.user : null;
 
     if (!user) {
-      // Query active user from database
+      // Query active, approved, non-deleted, non-locked user from database
       const dbUser = await prisma.user.findUnique({
         where: { id: payload.userId },
-        select: { id: true, email: true, fullName: true, role: true, status: true, isSuperAdmin: true, adminId: true },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          status: true,
+          isSuperAdmin: true,
+          isApproved: true,
+          isDeleted: true,
+          lockoutUntil: true,
+          adminId: true,
+        },
       });
 
-      if (!dbUser || dbUser.status !== 'ACTIVE') {
+      if (
+        !dbUser ||
+        dbUser.isDeleted ||
+        dbUser.status !== 'ACTIVE' ||
+        (!dbUser.isApproved && !dbUser.isSuperAdmin) ||
+        (dbUser.lockoutUntil && dbUser.lockoutUntil > new Date())
+      ) {
         userSessionCache.delete(payload.userId);
         res.status(403).json({
           success: false,
-          error: { message: 'Account is deactivated or not found.' },
+          error: { message: 'Account is deactivated, locked, or not authorized.' },
         });
         return;
       }

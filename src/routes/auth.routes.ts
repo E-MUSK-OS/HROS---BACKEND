@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { AuthController } from '../controllers/auth.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { authLimiter } from '../middlewares/rateLimiter.middleware';
+import { authLimiter, loginLimiter } from '../middlewares/rateLimiter.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
 
@@ -10,6 +10,7 @@ const router = Router();
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6),
+  otp: z.string().trim().optional(),
 });
 
 const setupAdminSchema = z.object({
@@ -62,7 +63,7 @@ router.post('/setup-admin', authLimiter, validateRequest({ body: setupAdminSchem
 // Standard auth routes
 router.post('/register', authLimiter, validateRequest({ body: registerSchema }), AuthController.register);
 router.get('/approve-admin', AuthController.handleAdminApprovalByLink);
-router.post('/login', authLimiter, validateRequest({ body: loginSchema }), AuthController.login);
+router.post('/login', loginLimiter, validateRequest({ body: loginSchema }), AuthController.login);
 router.post('/logout', AuthController.logout);
 router.get('/me', requireAuth, AuthController.me);
 router.post('/change-password', requireAuth, validateRequest({ body: changePasswordSchema }), AuthController.changePassword);

@@ -10,6 +10,7 @@ const router = (0, express_1.Router)();
 const loginSchema = zod_1.z.object({
     email: zod_1.z.string().email(),
     password: zod_1.z.string().min(6),
+    otp: zod_1.z.string().trim().optional(),
 });
 const setupAdminSchema = zod_1.z.object({
     fullName: zod_1.z.string().min(2),
@@ -53,7 +54,7 @@ router.post('/setup-admin', rateLimiter_middleware_1.authLimiter, (0, validation
 // Standard auth routes
 router.post('/register', rateLimiter_middleware_1.authLimiter, (0, validation_middleware_1.validateRequest)({ body: registerSchema }), auth_controller_1.AuthController.register);
 router.get('/approve-admin', auth_controller_1.AuthController.handleAdminApprovalByLink);
-router.post('/login', rateLimiter_middleware_1.authLimiter, (0, validation_middleware_1.validateRequest)({ body: loginSchema }), auth_controller_1.AuthController.login);
+router.post('/login', rateLimiter_middleware_1.loginLimiter, (0, validation_middleware_1.validateRequest)({ body: loginSchema }), auth_controller_1.AuthController.login);
 router.post('/logout', auth_controller_1.AuthController.logout);
 router.get('/me', auth_middleware_1.requireAuth, auth_controller_1.AuthController.me);
 router.post('/change-password', auth_middleware_1.requireAuth, (0, validation_middleware_1.validateRequest)({ body: changePasswordSchema }), auth_controller_1.AuthController.changePassword);

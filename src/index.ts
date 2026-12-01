@@ -7,6 +7,7 @@ import compression from 'compression';
 import { config, isAllowedOrigin } from './config';
 import apiRouter from './routes';
 import { errorHandler } from './middlewares/error.middleware';
+import { apiLimiter } from './middlewares/rateLimiter.middleware';
 import { SocketService } from './services/socket.service';
 import { SchedulerService } from './services/scheduler.service';
 import { EmailService } from './services/email.service';
@@ -14,6 +15,9 @@ import { checkDatabaseConnection, prisma } from './database/prisma';
 
 export const app = express();
 export const server = http.createServer(app);
+
+// Trust first proxy (Render / Vercel / Nginx) so rate limiters see real client IPs
+app.set('trust proxy', 1);
 
 // Security Headers
 app.use(
@@ -62,8 +66,8 @@ app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'healthy', uptime: process.uptime(), timestamp: new Date().toISOString() });
 });
 
-// Mount REST API
-app.use('/api/v1', apiRouter);
+// Mount REST API with global rate limiter
+app.use('/api/v1', apiLimiter, apiRouter);
 
 // 404 handler for undefined endpoints
 app.use((req, res) => {

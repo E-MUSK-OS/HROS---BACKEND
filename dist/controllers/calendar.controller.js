@@ -121,6 +121,10 @@ class CalendarController {
                 res.status(403).json({ success: false, error: { message: 'Access denied. You can only modify your own events.' } });
                 return;
             }
+            if (existing.isCompleted) {
+                res.status(400).json({ success: false, error: { message: 'Completed reminders cannot be edited.' } });
+                return;
+            }
             const updateData = {};
             if (title !== undefined)
                 updateData.title = title.trim();

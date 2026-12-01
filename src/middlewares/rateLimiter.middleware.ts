@@ -1,6 +1,18 @@
 import rateLimit from 'express-rate-limit';
 
-// Rate limiter for authentication attempts (login, password reset, admin setup)
+// Strict rate limiter for login endpoint
+export const loginLimiter = rateLimit({
+  windowMs: 20 * 60 * 1000, // 20 minutes
+  max: 25, // 25 login attempts per IP per 20 minutes (account lockout enforces >10 wrong passwords per account)
+  message: {
+    success: false,
+    error: { message: 'Too many login attempts from this IP. Please try again after 20 minutes.' },
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Rate limiter for authentication attempts (password reset, registration, admin setup)
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 20, // 20 requests per IP

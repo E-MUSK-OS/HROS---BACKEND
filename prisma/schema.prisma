@@ -144,6 +144,11 @@ model User {
   isApproved              Boolean        @default(true)
   approvalToken           String?        @unique
   approvedAt              DateTime?
+  failedLoginAttempts     Int            @default(0)
+  lockoutUntil            DateTime?
+  requiresLoginOtp        Boolean        @default(false)
+  loginOtpHash            String?
+  loginOtpExpiresAt       DateTime?
   department              String?
   jobTitle                String?
   phone                   String?

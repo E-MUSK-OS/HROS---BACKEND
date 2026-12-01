@@ -7,6 +7,7 @@ import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { UserCodeService } from '../services/userCode.service';
 import { config } from '../config';
+import { invalidateUserAuthCache } from '../middlewares/auth.middleware';
 import { Role, AccountStatus, NotificationType } from '@prisma/client';
 
 // In-memory caches to minimize Neon DB round-trips
@@ -379,14 +380,17 @@ export class AuthController {
   // Login
   static async login(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { email, password } = req.body;
+      const { email, password, otp } = req.body;
       const normalizedEmail = email.toLowerCase().trim();
+
+      const MAX_FAILED_ATTEMPTS = 10;
+      const LOCKOUT_DURATION_MS = 20 * 60 * 1000; // 20 minutes
 
       const user = await prisma.user.findUnique({
         where: { email: normalizedEmail },
       });
 
-      if (!user) {
+      if (!user || user.isDeleted) {
         res.status(401).json({
           success: false,
           error: { message: 'Invalid email or password.' },
@@ -394,8 +398,67 @@ export class AuthController {
         return;
       }
 
+      // Check if account is currently locked out (cannot be bypassed even with correct password)
+      if (user.lockoutUntil && user.lockoutUntil > new Date()) {
+        const remainingMinutes = Math.max(1, Math.ceil((user.lockoutUntil.getTime() - Date.now()) / 60000));
+        res.status(429).json({
+          success: false,
+          error: {
+            code: 'ACCOUNT_LOCKED',
+            message: `Too many incorrect password attempts. Your account is locked for ${remainingMinutes} more minute${remainingMinutes === 1 ? '' : 's'}.`,
+          },
+        });
+        return;
+      }
+
       const isValidPassword = await AuthService.comparePassword(password, user.passwordHash);
       if (!isValidPassword) {
+        // Reset counter if a previous lockout has already expired
+        const baseAttempts =
+          user.lockoutUntil && user.lockoutUntil <= new Date() ? 0 : user.failedLoginAttempts || 0;
+        const nextAttempts = baseAttempts + 1;
+
+        if (nextAttempts > MAX_FAILED_ATTEMPTS) {
+          const lockoutUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+          await prisma.user.update({
+            where: { id: user.id },
+            data: {
+              failedLoginAttempts: nextAttempts,
+              lockoutUntil,
+              requiresLoginOtp: true,
+              loginOtpHash: null,
+              loginOtpExpiresAt: null,
+            },
+          });
+          invalidateUserAuthCache(user.id);
+
+          await AuditService.log({
+            actorId: user.id,
+            action: 'USER_LOGIN_LOCKED',
+            entityType: 'USER',
+            entityId: user.id,
+            metadata: { failedAttempts: nextAttempts, lockoutMinutes: 20 },
+            req,
+          });
+
+          res.status(429).json({
+            success: false,
+            error: {
+              code: 'ACCOUNT_LOCKED',
+              message: 'Too many incorrect password attempts. Your account has been locked for 20 minutes.',
+            },
+          });
+          return;
+        }
+
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            failedLoginAttempts: nextAttempts,
+            lockoutUntil: null,
+          },
+        });
+
         res.status(401).json({
           success: false,
           error: { message: 'Invalid email or password.' },
@@ -423,6 +486,80 @@ export class AuthController {
           error: { message: 'Your account is currently inactive. Please contact your workspace administrator.' },
         });
         return;
+      }
+
+      // If account previously triggered the >10 failed-password lockout, require email OTP after password succeeds
+      if (user.requiresLoginOtp) {
+        const cleanOtp = typeof otp === 'string' ? otp.replace(/\D/g, '').trim() : '';
+
+        if (!cleanOtp) {
+          const generatedOtp = AuthService.generateOtp();
+          const loginOtpHash = AuthService.hashToken(generatedOtp);
+          const loginOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+          await prisma.user.update({
+            where: { id: user.id },
+            data: {
+              loginOtpHash,
+              loginOtpExpiresAt,
+            },
+          });
+
+          await EmailService.sendLoginVerificationOtp({
+            to: user.email,
+            userName: user.fullName,
+            otp: generatedOtp,
+            expiresMinutes: 10,
+          });
+
+          res.json({
+            success: true,
+            data: {
+              requiresOtp: true,
+              email: user.email,
+              message:
+                'Security verification required after multiple failed login attempts. A 6-digit OTP has been sent to your registered email.',
+            },
+          });
+          return;
+        }
+
+        if (
+          cleanOtp.length !== 6 ||
+          !user.loginOtpHash ||
+          !user.loginOtpExpiresAt ||
+          user.loginOtpExpiresAt <= new Date() ||
+          AuthService.hashToken(cleanOtp) !== user.loginOtpHash
+        ) {
+          res.status(401).json({
+            success: false,
+            error: {
+              code: 'INVALID_LOGIN_OTP',
+              message: 'Invalid or expired verification OTP. Please check your email and try again.',
+            },
+          });
+          return;
+        }
+      }
+
+      // Reset failed login counter & OTP state on successful authentication
+      if (
+        user.failedLoginAttempts > 0 ||
+        user.lockoutUntil !== null ||
+        user.requiresLoginOtp ||
+        user.loginOtpHash !== null ||
+        user.loginOtpExpiresAt !== null
+      ) {
+        await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            failedLoginAttempts: 0,
+            lockoutUntil: null,
+            requiresLoginOtp: false,
+            loginOtpHash: null,
+            loginOtpExpiresAt: null,
+          },
+        });
       }
 
       const token = AuthService.generateToken({

@@ -135,6 +135,11 @@ export class CalendarController {
         return;
       }
 
+      if (existing.isCompleted) {
+        res.status(400).json({ success: false, error: { message: 'Completed reminders cannot be edited.' } });
+        return;
+      }
+
       const updateData: any = {};
       if (title !== undefined) updateData.title = title.trim();
       if (description !== undefined) updateData.description = description?.trim() || null;
