@@ -1,45 +1,47 @@
 import dotenv from 'dotenv';
 import path from 'path';
+import crypto from 'crypto';
 
 // Load .env from backend folder or environment
 dotenv.config();
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
-// Safe Neon Database URL fallbacks to ensure serverless Vercel functions never crash on cold start
-const DEFAULT_DATABASE_URL =
-  'postgresql://neondb_owner:npg_QVuKqFRmU75l@ep-shy-morning-aoq4511f-pooler.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require';
-const DEFAULT_DIRECT_URL =
-  'postgresql://neondb_owner:npg_QVuKqFRmU75l@ep-shy-morning-aoq4511f.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require';
+const env = process.env.NODE_ENV || 'development';
+const isProduction = env === 'production';
 
-if (!process.env.DATABASE_URL) {
-  process.env.DATABASE_URL = DEFAULT_DATABASE_URL;
+if (isProduction && !process.env.DATABASE_URL) {
+  throw new Error('FATAL: DATABASE_URL environment variable is required in production.');
 }
-if (!process.env.DIRECT_URL) {
-  process.env.DIRECT_URL = DEFAULT_DIRECT_URL;
+if (isProduction && !process.env.JWT_SECRET) {
+  throw new Error('FATAL: JWT_SECRET environment variable is required in production.');
 }
+
+// Ephemeral fallback secrets for local dev/test only (never hardcoded)
+const devFallbackJwtSecret = crypto.randomBytes(32).toString('hex');
+const devFallbackCookieSecret = crypto.randomBytes(32).toString('hex');
 
 export const config = {
-  env: process.env.NODE_ENV || 'development',
+  env,
   port: parseInt(process.env.PORT || '5000', 10),
   frontendUrl:
     process.env.FRONTEND_URL ||
-    (process.env.NODE_ENV === 'production' ? 'https://hros-frontend.vercel.app' : 'http://localhost:3000'),
+    (isProduction ? '' : 'http://localhost:3000'),
   backendUrl: process.env.BACKEND_URL || 'http://localhost:5000',
-  
+
   // Database
   databaseUrl: process.env.DATABASE_URL || '',
   directUrl: process.env.DIRECT_URL || '',
 
   // Auth & Security
-  jwtSecret: process.env.JWT_SECRET || 'hros-super-secure-production-ready-jwt-secret-key-32chars',
+  jwtSecret: process.env.JWT_SECRET || devFallbackJwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
-  cookieSecret: process.env.COOKIE_SECRET || 'hros-cookie-secret-key-32chars',
+  cookieSecret: process.env.COOKIE_SECRET || devFallbackCookieSecret,
 
-  // Email (Auto-configured for Gmail SMTP when user credentials are provided)
+  // Email
   emailProvider: process.env.EMAIL_PROVIDER || (process.env.SMTP_USER ? 'smtp' : 'log'),
   emailFrom:
     process.env.EMAIL_FROM ||
-    (process.env.SMTP_USER ? `HROS Workspace <${process.env.SMTP_USER}>` : 'HROS Workspace <0107hros@gmail.com>'),
+    (process.env.SMTP_USER ? `HROS Workspace <${process.env.SMTP_USER}>` : ''),
   smtp: {
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
     port: parseInt(process.env.SMTP_PORT || '465', 10),
@@ -57,41 +59,37 @@ export const config = {
   },
 
   // CORS
-  corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:3000').split(',').map((o) => o.trim()),
+  corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:3000')
+    .split(',')
+    .map((o) => o.trim().replace(/\/$/, ''))
+    .filter((o) => o && o !== '*'),
 
   // Web Push (VAPID)
-  vapidPublicKey:
-    process.env.VAPID_PUBLIC_KEY ||
-    'BDTEfrzIdjrCoJgZteDhbuIVaqYAk1kfUOeOKoUcGdu1HSXzjr9QEb5g8gqZdRQVeLBtzfkuOg-4xBEhqFBgI8U',
-  vapidPrivateKey:
-    process.env.VAPID_PRIVATE_KEY || 'NvToEzXlhYcssBDEhPpX7KfVXBHHZB-oHJKMgIP6A7w',
-  vapidSubject: process.env.VAPID_SUBJECT || 'mailto:0107hros@gmail.com',
+  vapidPublicKey: process.env.VAPID_PUBLIC_KEY || '',
+  vapidPrivateKey: process.env.VAPID_PRIVATE_KEY || '',
+  vapidSubject: process.env.VAPID_SUBJECT || '',
 };
 
 /**
  * Validates whether an incoming HTTP or WebSocket origin is permitted.
- * Automatically supports localhost, any *.vercel.app domain, *.onrender.com domain,
- * and explicitly configured FRONTEND_URL or CORS_ORIGINS.
+ * In production, only explicitly configured FRONTEND_URL or CORS_ORIGINS are allowed.
  */
 export const isAllowedOrigin = (origin: string | undefined): boolean => {
-  if (!origin) return true; // server-to-server, curl, mobile, health checks
-  if (config.env === 'development') return true;
-  if (origin.includes('localhost') || origin.includes('127.0.0.1')) return true;
-  if (config.corsOrigins.includes(origin) || config.corsOrigins.includes('*')) return true;
-  if (config.frontendUrl && (origin === config.frontendUrl || origin === config.frontendUrl.replace(/\/$/, ''))) return true;
+  if (!origin) return true; // server-to-server, curl, health checks
+  const normalizedOrigin = origin.replace(/\/$/, '');
 
-  try {
-    const url = new URL(origin);
-    // Allow any Vercel production or preview deployment
-    if (url.hostname.endsWith('.vercel.app') || url.hostname === 'vercel.app') {
+  if (config.env === 'development' || config.env === 'test') {
+    if (normalizedOrigin.includes('localhost') || normalizedOrigin.includes('127.0.0.1')) {
       return true;
     }
-    // Allow any Render web service domain
-    if (url.hostname.endsWith('.onrender.com')) {
-      return true;
-    }
-  } catch {
-    // ignore parse errors
+  }
+
+  if (config.corsOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  if (config.frontendUrl && normalizedOrigin === config.frontendUrl.replace(/\/$/, '')) {
+    return true;
   }
 
   return false;

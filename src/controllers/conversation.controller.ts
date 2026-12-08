@@ -1378,6 +1378,14 @@ export class ConversationController {
       // Collect unique member IDs including current user
       const uniqueMemberIds = Array.from(new Set([currentUserId, ...memberIds]));
 
+      if (uniqueMemberIds.length <= 2) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'A group chat must contain more than 2 users (select at least 2 colleagues).' },
+        });
+        return;
+      }
+
       // Verify users exist and are active
       const validUsers = await prisma.user.findMany({
         where: {

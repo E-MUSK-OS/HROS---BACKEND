@@ -7,21 +7,27 @@ import { z } from 'zod';
 
 const router = Router();
 
+const strongPasswordSchema = z
+  .string()
+  .min(8, 'Password must be at least 8 characters long')
+  .regex(/\d/, 'Password must contain at least one number')
+  .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character');
+
 const loginSchema = z.object({
   email: z.string().email(),
-  password: z.string().min(6),
+  password: strongPasswordSchema,
   otp: z.string().trim().optional(),
 });
 
 const setupAdminSchema = z.object({
   fullName: z.string().min(2),
   email: z.string().email(),
-  password: z.string().min(8),
+  password: strongPasswordSchema,
 });
 
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1),
-  newPassword: z.string().min(8),
+  newPassword: strongPasswordSchema,
 });
 
 const forgotPasswordSchema = z.object({
@@ -38,7 +44,7 @@ const resetPasswordSchema = z
     email: z.string().email().optional(),
     otp: z.string().optional(),
     token: z.string().optional(),
-    newPassword: z.string().min(6),
+    newPassword: strongPasswordSchema,
   })
   .refine((data) => (data.email && data.otp) || data.token, {
     message: 'Either (email and otp) or token must be provided',
@@ -47,7 +53,7 @@ const resetPasswordSchema = z
 const registerSchema = z.object({
   fullName: z.string().min(2, 'Full name must be at least 2 characters'),
   email: z.string().email('Valid email address is required'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
+  password: strongPasswordSchema,
   role: z.enum(['ADMIN', 'USER', 'MASTER_ADMIN']).default('USER'),
   phone: z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits').optional().nullable().or(z.literal('')),
   department: z.string().optional(),

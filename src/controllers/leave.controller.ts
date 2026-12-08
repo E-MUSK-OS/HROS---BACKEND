@@ -31,7 +31,7 @@ export class LeaveController {
       const leave = await prisma.leaveRequest.create({
         data: {
           userId: user.userId,
-          applicantName: (applicantName && applicantName.trim()) || user.fullName,
+          applicantName: user.fullName,
           leaveType: cleanedLeaveType,
           startDate: parsedStart,
           endDate: parsedEnd,
@@ -384,6 +384,184 @@ export class LeaveController {
       });
 
       res.json({ success: true, message: 'Leave request cancelled / deleted.' });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Request cancellation of an approved leave (User sends to Admin)
+  static async requestCancellation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const { cancelReason } = req.body;
+      const user = req.user!;
+
+      if (!cancelReason || cancelReason.trim().length < 3) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Please provide a brief reason for cancelling this leave.' },
+        });
+        return;
+      }
+
+      const leave = await prisma.leaveRequest.findUnique({ where: { id } });
+      if (!leave) {
+        res.status(404).json({ success: false, error: { message: 'Leave request not found.' } });
+        return;
+      }
+
+      if (leave.userId !== user.userId) {
+        res.status(403).json({ success: false, error: { message: 'You can only request cancellation for your own leave.' } });
+        return;
+      }
+
+      if (leave.status !== LeaveStatus.APPROVED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Cancellation requests are only for approved leaves.' },
+        });
+        return;
+      }
+
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const leaveEnd = new Date(leave.endDate);
+      leaveEnd.setHours(23, 59, 59, 999);
+      if (leaveEnd.getTime() < todayStart.getTime()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Cannot cancel a leave whose date has already passed.' },
+        });
+        return;
+      }
+
+      const updated = await prisma.leaveRequest.update({
+        where: { id },
+        data: {
+          rejectionReason: `[CANCEL_REQUEST] ${cancelReason.trim()}`,
+        },
+        include: {
+          user: {
+            select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+          },
+        },
+      });
+
+      const admins = await prisma.user.findMany({
+        where: {
+          isSuperAdmin: false,
+          status: 'ACTIVE',
+          OR: [
+            { id: user.adminId || undefined },
+            { role: Role.ADMIN },
+          ],
+        },
+        select: { id: true },
+      });
+
+      await Promise.all(
+        admins.map((admin) =>
+          NotificationService.create({
+            userId: admin.id,
+            actorId: user.userId,
+            title: `Leave Cancellation Request: ${user.fullName}`,
+            message: `${user.fullName} wants to cancel their ${leave.leaveType} leave: "${cancelReason.trim()}"`,
+            type: NotificationType.LEAVE_REQUEST,
+            link: '/leaves',
+          }).catch(() => {})
+        )
+      );
+
+      SocketService.broadcastToAll('leave_status_updated', {
+        leaveId: id,
+        leave: updated,
+      });
+
+      res.json({ success: true, data: { leave: updated } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin approves cancellation -> removes the leave from DB & Admin Dashboard
+  static async approveCancellation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const admin = req.user!;
+
+      const leave = await prisma.leaveRequest.findUnique({ where: { id } });
+      if (!leave) {
+        res.status(404).json({ success: false, error: { message: 'Leave request not found.' } });
+        return;
+      }
+
+      if (!leave.rejectionReason?.startsWith('[CANCEL_REQUEST]')) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'No pending cancellation request found for this leave.' },
+        });
+        return;
+      }
+
+      await prisma.leaveRequest.delete({ where: { id } });
+
+      await NotificationService.create({
+        userId: leave.userId,
+        actorId: admin.userId,
+        title: 'Leave Cancellation Approved',
+        message: `Your leave cancellation request was approved by ${admin.fullName}. Your leave has been removed.`,
+        type: NotificationType.LEAVE_APPROVED,
+        link: '/leaves',
+      }).catch(() => {});
+
+      SocketService.broadcastToAll('leave_status_updated', {
+        leaveId: id,
+        deleted: true,
+      });
+
+      res.json({ success: true, message: 'Leave cancellation approved and leave removed.' });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin declines cancellation -> keeps the leave as APPROVED
+  static async declineCancellation(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const admin = req.user!;
+
+      const leave = await prisma.leaveRequest.findUnique({ where: { id } });
+      if (!leave) {
+        res.status(404).json({ success: false, error: { message: 'Leave request not found.' } });
+        return;
+      }
+
+      const updated = await prisma.leaveRequest.update({
+        where: { id },
+        data: { rejectionReason: null },
+        include: {
+          user: {
+            select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+          },
+        },
+      });
+
+      await NotificationService.create({
+        userId: leave.userId,
+        actorId: admin.userId,
+        title: 'Leave Cancellation Declined',
+        message: `Your leave cancellation request was declined by ${admin.fullName}. Your leave remains approved.`,
+        type: NotificationType.LEAVE_REJECTED,
+        link: '/leaves',
+      }).catch(() => {});
+
+      SocketService.broadcastToAll('leave_status_updated', {
+        leaveId: id,
+        leave: updated,
+      });
+
+      res.json({ success: true, data: { leave: updated } });
     } catch (error) {
       next(error);
     }

@@ -26,16 +26,34 @@ export class EmailService {
           user: config.smtp.user,
           pass: config.smtp.password,
         },
-        pool: true,
-        maxConnections: 3,
-        maxMessages: 100,
-        connectionTimeout: 10000,
-        greetingTimeout: 5000,
-        socketTimeout: 15000,
-      });
+        family: 4,
+        connectionTimeout: 15000,
+        greetingTimeout: 10000,
+        socketTimeout: 20000,
+      } as nodemailer.TransportOptions);
       return this.transporter;
     }
     return null;
+  }
+
+  private static createFallbackStartTlsTransporter(): nodemailer.Transporter | null {
+    if (config.emailProvider !== 'smtp' || !config.smtp.user) return null;
+    const fallbackPort = config.smtp.port === 587 ? 465 : 587;
+    const fallbackSecure = fallbackPort === 465;
+    return nodemailer.createTransport({
+      host: config.smtp.host,
+      port: fallbackPort,
+      secure: fallbackSecure,
+      requireTLS: !fallbackSecure,
+      auth: {
+        user: config.smtp.user,
+        pass: config.smtp.password,
+      },
+      family: 4,
+      connectionTimeout: 15000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
+    } as nodemailer.TransportOptions);
   }
 
   static async verifyConnection(): Promise<boolean> {
@@ -163,18 +181,59 @@ export class EmailService {
       console.log(`[Live Email Dispatched via Gmail SMTP]: Sent to ${to} (MessageId: ${info.messageId})`);
       return { accepted: true, messageId: info.messageId };
     } catch (err: any) {
-      const errorMessage = err?.message || 'SMTP delivery failed';
-      console.error('[EmailService Error]:', errorMessage);
+      this.transporter = null;
+      const firstError = err?.message || 'SMTP delivery failed';
+      console.warn('[EmailService Primary SMTP Failed, retrying fallback port]:', firstError);
+
+      // Retry once via alternate SMTP port (587 STARTTLS <-> 465 SSL)
+      const fallbackTransporter = this.createFallbackStartTlsTransporter();
+      if (fallbackTransporter) {
+        try {
+          const retryInfo = await fallbackTransporter.sendMail({
+            from: config.emailFrom,
+            to,
+            subject,
+            text,
+            html,
+          });
+
+          await prisma.emailDelivery.update({
+            where: { id: delivery.id },
+            data: {
+              status: EmailStatus.ACCEPTED,
+              providerMessageId: retryInfo.messageId,
+              attempts: 2,
+            },
+          });
+
+          console.log(`[Live Email Dispatched via Fallback SMTP]: Sent to ${to} (MessageId: ${retryInfo.messageId})`);
+          return { accepted: true, messageId: retryInfo.messageId };
+        } catch (retryErr: any) {
+          const retryMsg = retryErr?.message || firstError;
+          console.error('[EmailService Fallback Error]:', retryMsg);
+          await prisma.emailDelivery.update({
+            where: { id: delivery.id },
+            data: {
+              status: EmailStatus.FAILED,
+              errorMessage: retryMsg,
+              attempts: 2,
+            },
+          });
+          return { accepted: false, error: retryMsg };
+        }
+      }
+
+      console.error('[EmailService Error]:', firstError);
 
       await prisma.emailDelivery.update({
         where: { id: delivery.id },
         data: {
           status: EmailStatus.FAILED,
-          errorMessage,
+          errorMessage: firstError,
         },
       });
 
-      return { accepted: false, error: errorMessage };
+      return { accepted: false, error: firstError };
     }
   }
 

@@ -672,6 +672,23 @@ export class AuthController {
         lastSettingsFetch = Date.now();
       }
 
+      const [passwordChangeCount, lastPasswordChange] = await Promise.all([
+        prisma.auditLog.count({
+          where: {
+            actorId: user.id,
+            action: { in: ['PASSWORD_CHANGED', 'PASSWORD_RESET_COMPLETED'] },
+          },
+        }),
+        prisma.auditLog.findFirst({
+          where: {
+            actorId: user.id,
+            action: { in: ['PASSWORD_CHANGED', 'PASSWORD_RESET_COMPLETED'] },
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        }),
+      ]);
+
       const token = AuthService.generateToken({
         userId: user.id,
         email: user.email,
@@ -682,7 +699,11 @@ export class AuthController {
       res.json({
         success: true,
         data: {
-          user,
+          user: {
+            ...user,
+            passwordChangeCount,
+            lastPasswordChangedAt: lastPasswordChange?.createdAt || null,
+          },
           workspace: settings || { workspaceName: 'HROS' },
           token,
         },
@@ -797,13 +818,23 @@ export class AuthController {
       });
 
       // Send OTP to user's or admin's registered email
-      await EmailService.sendPasswordResetOtp({
+      const emailResult = await EmailService.sendPasswordResetOtp({
         to: user.email,
         userName: user.fullName,
         otp,
         expiresMinutes: 10,
         role: user.role,
       });
+
+      if (!emailResult.accepted) {
+        res.status(502).json({
+          success: false,
+          error: {
+            message: 'Unable to deliver the OTP email right now. Please verify SMTP connectivity and try again.',
+          },
+        });
+        return;
+      }
 
       await AuditService.log({
         actorId: user.id,

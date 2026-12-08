@@ -142,6 +142,14 @@ export class ReportController {
         return;
       }
 
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before submitting a progress report.' },
+        });
+        return;
+      }
+
       // Check authorization: User must be assignee or Admin
       if (user.role !== Role.ADMIN && task.assigneeId !== user.userId) {
         res.status(403).json({
@@ -713,13 +721,13 @@ export class ReportController {
       const trendMap = new Map(monthlyTrend.map((m) => [m.key, m]));
       for (const t of tasks) {
         const createdKey = `${new Date(t.createdAt).getFullYear()}-${String(new Date(t.createdAt).getMonth() + 1).padStart(2, '0')}`;
-        const createdBucket = trendMap.get(createdKey);
-        if (createdBucket) createdBucket.assigned++;
+        const bucket = trendMap.get(createdKey);
+        if (!bucket) continue;
 
-        if (t.status === TaskStatus.COMPLETED && t.completedAt) {
-          const compKey = `${new Date(t.completedAt).getFullYear()}-${String(new Date(t.completedAt).getMonth() + 1).padStart(2, '0')}`;
-          const compBucket = trendMap.get(compKey);
-          if (compBucket) compBucket.completed++;
+        bucket.assigned++;
+
+        if (t.status === TaskStatus.COMPLETED) {
+          bucket.completed++;
         }
 
         const isActiveOverdue =
@@ -737,10 +745,8 @@ export class ReportController {
           return doneDay > dueDay;
         })();
 
-        if ((isActiveOverdue || isCompletedOverdue) && t.dueDate) {
-          const dueKey = `${new Date(t.dueDate).getFullYear()}-${String(new Date(t.dueDate).getMonth() + 1).padStart(2, '0')}`;
-          const dueBucket = trendMap.get(dueKey);
-          if (dueBucket) dueBucket.overdue++;
+        if (isActiveOverdue || isCompletedOverdue) {
+          bucket.overdue++;
         }
       }
 

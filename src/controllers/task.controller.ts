@@ -358,6 +358,14 @@ export class TaskController {
         return;
       }
 
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
+        return;
+      }
+
       const isAdmin = user.role === Role.ADMIN;
       const isAssignee = task.assigneeId === user.userId;
 
@@ -417,7 +425,25 @@ export class TaskController {
         if (startDate !== undefined) updateData.startDate = startDate ? new Date(startDate) : null;
         if (progress !== undefined) updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
         if (status !== undefined) {
+          if (task.status === TaskStatus.COMPLETED && status !== TaskStatus.COMPLETED) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: 'Completed tasks are locked and cannot be moved back to To Do, In Progress, or In Review.',
+              },
+            });
+            return;
+          }
           if (status === TaskStatus.COMPLETED) {
+            if (task.status === TaskStatus.TODO && !task.startedAt) {
+              res.status(400).json({
+                success: false,
+                error: {
+                  message: 'Task must be started and worked on before it can be marked as Completed.',
+                },
+              });
+              return;
+            }
             const uncompletedChecklists = await prisma.taskChecklistItem.count({
               where: { taskId: id, isCompleted: false },
             });
@@ -437,15 +463,6 @@ export class TaskController {
             if (status === TaskStatus.TODO) {
               updateData.progress = 0;
               updateData.startedAt = null;
-            } else if (task.status === TaskStatus.COMPLETED && progress === undefined) {
-              // Reverted from COMPLETED to IN_PROGRESS or IN_REVIEW
-              const totalItems = await prisma.taskChecklistItem.count({ where: { taskId: id } });
-              if (totalItems > 0) {
-                const completedItems = await prisma.taskChecklistItem.count({ where: { taskId: id, isCompleted: true } });
-                updateData.progress = Math.round((completedItems / totalItems) * 100);
-              } else {
-                updateData.progress = status === TaskStatus.IN_REVIEW ? 80 : 0;
-              }
             }
           }
           updateData.status = status;
@@ -527,6 +544,14 @@ export class TaskController {
         return;
       }
 
+      if (item.task.status === TaskStatus.TODO && !item.task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
+        return;
+      }
+
       const updated = await prisma.taskChecklistItem.update({
         where: { id: itemId },
         data: { isCompleted },
@@ -568,6 +593,14 @@ export class TaskController {
         return;
       }
 
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
+        return;
+      }
+
       await prisma.taskChecklistItem.updateMany({
         where: { taskId },
         data: { isCompleted: Boolean(isCompleted) },
@@ -603,6 +636,19 @@ export class TaskController {
 
       if (!content || !content.trim()) {
         res.status(400).json({ success: false, error: { message: 'Comment content cannot be empty' } });
+        return;
+      }
+
+      const task = await prisma.task.findUnique({ where: { id } });
+      if (!task) {
+        res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before posting comments.' },
+        });
         return;
       }
 
@@ -644,6 +690,14 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
         return;
       }
 
@@ -730,6 +784,14 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
         return;
       }
 
@@ -829,6 +891,22 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
+        return;
+      }
+
+      if (task.status === 'COMPLETED' || task.status === 'CANCELLED') {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Completed or cancelled tasks cannot be forwarded to others.' },
+        });
         return;
       }
 
@@ -1005,6 +1083,14 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.status === TaskStatus.TODO && !task.startedAt) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Task must be started before checklist items can be edited.' },
+        });
         return;
       }
 

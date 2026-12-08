@@ -26,11 +26,12 @@ export class ProjectController {
             ],
           });
         } else {
-          // Regular user: projects where they are an active member
+          // Regular user: projects where they are an active member OR have tasks assigned
           andConditions.push({
-            members: {
-              some: { userId: user.userId },
-            },
+            OR: [
+              { members: { some: { userId: user.userId } } },
+              { tasks: { some: { assigneeId: user.userId } } },
+            ],
           });
         }
       }
@@ -155,7 +156,8 @@ export class ProjectController {
           }
         } else {
           const isMember = project.members.some((m) => m.userId === user.userId);
-          if (!isMember) {
+          const hasAssignedTask = project.tasks.some((t) => t.assigneeId === user.userId);
+          if (!isMember && !hasAssignedTask) {
             res.status(403).json({
               success: false,
               error: { message: 'Access denied. You are not a member of this project.' },

@@ -47,19 +47,27 @@ export class UploadController {
   static async serveFile(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const fileKey = req.params.fileKey as string;
+      const attachment = await prisma.attachment.findFirst({
+        where: { fileKey },
+      });
+
       const filePath = StorageService.getFilePath(fileKey);
 
       if (filePath) {
-        // Security: verify safe path
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const safeInlineImages = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
+        const ext = path.extname(filePath).toLowerCase();
+        if (!safeInlineImages.has(ext)) {
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${encodeURIComponent(attachment?.fileName || path.basename(filePath))}"`
+          );
+        }
         res.sendFile(filePath);
         return;
       }
 
       // If uploaded to Cloudinary, redirect to Cloudinary CDN URL
-      const attachment = await prisma.attachment.findFirst({
-        where: { fileKey },
-      });
-
       if (attachment?.fileUrl) {
         res.redirect(attachment.fileUrl);
         return;
