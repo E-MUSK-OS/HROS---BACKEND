@@ -28,7 +28,7 @@ export class ConversationController {
             memberships: {
               include: {
                 user: {
-                  select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true },
+                  select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true, role: true },
                 },
               },
             },
@@ -160,7 +160,7 @@ export class ConversationController {
         include: {
           memberships: {
             include: {
-              user: { select: { id: true, fullName: true, avatarUrl: true, email: true } },
+              user: { select: { id: true, fullName: true, avatarUrl: true, email: true, role: true } },
             },
           },
         },
@@ -182,7 +182,7 @@ export class ConversationController {
         include: {
           memberships: {
             include: {
-              user: { select: { id: true, fullName: true, avatarUrl: true, email: true } },
+              user: { select: { id: true, fullName: true, avatarUrl: true, email: true, role: true } },
             },
           },
         },
@@ -1487,6 +1487,11 @@ export class ConversationController {
       const newMemberIds = userIds.filter((uid: string) => !existingMemberIds.has(uid));
 
       if (newMemberIds.length > 0) {
+        const addedUsers = await prisma.user.findMany({
+          where: { id: { in: newMemberIds } },
+          select: { id: true, fullName: true },
+        });
+
         await prisma.conversationMembership.createMany({
           data: newMemberIds.map((uid: string) => ({
             conversationId: id,
@@ -1494,6 +1499,21 @@ export class ConversationController {
           })),
           skipDuplicates: true,
         });
+
+        const addedNames = addedUsers.map((u) => u.fullName).join(', ');
+        if (addedNames) {
+          const systemMsg = await prisma.message.create({
+            data: {
+              conversationId: id,
+              senderId: currentUserId,
+              content: `[SYSTEM] ${req.user!.fullName} added ${addedNames} to the group`,
+            },
+            include: {
+              sender: { select: { id: true, fullName: true, avatarUrl: true } },
+            },
+          });
+          SocketService.broadcastToConversation(id, 'new_message', systemMsg);
+        }
 
         SocketService.broadcastToConversation(id, 'members_updated', { conversationId: id });
         for (const uid of newMemberIds) {
@@ -1549,6 +1569,19 @@ export class ConversationController {
         },
       });
 
+      const systemMsg = await prisma.message.create({
+        data: {
+          conversationId: id,
+          senderId: currentUserId,
+          content: `[SYSTEM] ${req.user!.fullName} left the group`,
+        },
+        include: {
+          sender: { select: { id: true, fullName: true, avatarUrl: true } },
+        },
+      });
+
+      SocketService.broadcastToConversation(id, 'new_message', systemMsg);
+      SocketService.broadcastToConversation(id, 'members_updated', { conversationId: id });
       SocketService.broadcastToConversation(id, 'member_left', {
         conversationId: id,
         userId: currentUserId,

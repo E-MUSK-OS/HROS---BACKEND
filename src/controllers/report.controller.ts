@@ -726,10 +726,6 @@ export class ReportController {
 
         bucket.assigned++;
 
-        if (t.status === TaskStatus.COMPLETED) {
-          bucket.completed++;
-        }
-
         const isActiveOverdue =
           t.status !== TaskStatus.COMPLETED &&
           t.status !== TaskStatus.CANCELLED &&
@@ -747,6 +743,8 @@ export class ReportController {
 
         if (isActiveOverdue || isCompletedOverdue) {
           bucket.overdue++;
+        } else if (t.status === TaskStatus.COMPLETED) {
+          bucket.completed++;
         }
       }
 

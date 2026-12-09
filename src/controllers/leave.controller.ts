@@ -374,16 +374,27 @@ export class LeaveController {
         return;
       }
 
-      await prisma.leaveRequest.delete({
+      const updated = await prisma.leaveRequest.update({
         where: { id },
+        data: {
+          status: LeaveStatus.REJECTED,
+          rejectionReason: '[CANCELLED] Cancelled by applicant',
+          reviewedBy: user.fullName,
+          reviewedAt: new Date(),
+        },
+        include: {
+          user: {
+            select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+          },
+        },
       });
 
       SocketService.broadcastToAll('leave_status_updated', {
         leaveId: id,
-        deleted: true,
+        leave: updated,
       });
 
-      res.json({ success: true, message: 'Leave request cancelled / deleted.' });
+      res.json({ success: true, data: { leave: updated }, message: 'Leave request cancelled.' });
     } catch (error) {
       next(error);
     }
@@ -503,23 +514,37 @@ export class LeaveController {
         return;
       }
 
-      await prisma.leaveRequest.delete({ where: { id } });
+      const cancelReasonText = leave.rejectionReason.replace(/^\[CANCEL_REQUEST\]\s*/, '').trim();
+      const updated = await prisma.leaveRequest.update({
+        where: { id },
+        data: {
+          status: LeaveStatus.REJECTED,
+          rejectionReason: cancelReasonText ? `[CANCELLED] ${cancelReasonText}` : '[CANCELLED] Cancellation approved',
+          reviewedBy: admin.fullName,
+          reviewedAt: new Date(),
+        },
+        include: {
+          user: {
+            select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+          },
+        },
+      });
 
       await NotificationService.create({
         userId: leave.userId,
         actorId: admin.userId,
         title: 'Leave Cancellation Approved',
-        message: `Your leave cancellation request was approved by ${admin.fullName}. Your leave has been removed.`,
+        message: `Your leave cancellation request was approved by ${admin.fullName}. Your leave has been marked as cancelled.`,
         type: NotificationType.LEAVE_APPROVED,
         link: '/leaves',
       }).catch(() => {});
 
       SocketService.broadcastToAll('leave_status_updated', {
         leaveId: id,
-        deleted: true,
+        leave: updated,
       });
 
-      res.json({ success: true, message: 'Leave cancellation approved and leave removed.' });
+      res.json({ success: true, data: { leave: updated }, message: 'Leave cancellation approved.' });
     } catch (error) {
       next(error);
     }

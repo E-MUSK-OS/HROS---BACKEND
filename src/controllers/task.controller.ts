@@ -358,10 +358,10 @@ export class TaskController {
         return;
       }
 
-      if (task.status === TaskStatus.TODO && !task.startedAt) {
+      if (task.status === TaskStatus.COMPLETED) {
         res.status(400).json({
           success: false,
-          error: { message: 'Task must be started before checklist items can be edited.' },
+          error: { message: 'Completed tasks are locked and cannot be edited.' },
         });
         return;
       }
@@ -425,15 +425,6 @@ export class TaskController {
         if (startDate !== undefined) updateData.startDate = startDate ? new Date(startDate) : null;
         if (progress !== undefined) updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
         if (status !== undefined) {
-          if (task.status === TaskStatus.COMPLETED && status !== TaskStatus.COMPLETED) {
-            res.status(400).json({
-              success: false,
-              error: {
-                message: 'Completed tasks are locked and cannot be moved back to To Do, In Progress, or In Review.',
-              },
-            });
-            return;
-          }
           if (status === TaskStatus.COMPLETED) {
             if (task.status === TaskStatus.TODO && !task.startedAt) {
               res.status(400).json({
@@ -544,6 +535,14 @@ export class TaskController {
         return;
       }
 
+      if (item.task.status === TaskStatus.COMPLETED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Completed tasks are locked and checklist items cannot be edited.' },
+        });
+        return;
+      }
+
       if (item.task.status === TaskStatus.TODO && !item.task.startedAt) {
         res.status(400).json({
           success: false,
@@ -562,7 +561,7 @@ export class TaskController {
       const completedCount = await prisma.taskChecklistItem.count({ where: { taskId: item.taskId, isCompleted: true } });
       const calculatedProgress = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
-      if (item.task.status !== TaskStatus.COMPLETED && item.task.status !== TaskStatus.TODO) {
+      if (item.task.status !== TaskStatus.TODO) {
         await prisma.task.update({
           where: { id: item.taskId },
           data: { progress: calculatedProgress },
@@ -593,6 +592,14 @@ export class TaskController {
         return;
       }
 
+      if (task.status === TaskStatus.COMPLETED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Completed tasks are locked and checklist items cannot be edited.' },
+        });
+        return;
+      }
+
       if (task.status === TaskStatus.TODO && !task.startedAt) {
         res.status(400).json({
           success: false,
@@ -607,7 +614,7 @@ export class TaskController {
       });
 
       const calculatedProgress = Boolean(isCompleted) ? 100 : 0;
-      if (task.status !== TaskStatus.COMPLETED && task.status !== TaskStatus.TODO) {
+      if (task.status !== TaskStatus.TODO) {
         await prisma.task.update({
           where: { id: taskId },
           data: { progress: calculatedProgress },
@@ -690,14 +697,6 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
-        return;
-      }
-
-      if (task.status === TaskStatus.TODO && !task.startedAt) {
-        res.status(400).json({
-          success: false,
-          error: { message: 'Task must be started before checklist items can be edited.' },
-        });
         return;
       }
 
@@ -784,14 +783,6 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
-        return;
-      }
-
-      if (task.status === TaskStatus.TODO && !task.startedAt) {
-        res.status(400).json({
-          success: false,
-          error: { message: 'Task must be started before checklist items can be edited.' },
-        });
         return;
       }
 
@@ -891,14 +882,6 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
-        return;
-      }
-
-      if (task.status === TaskStatus.TODO && !task.startedAt) {
-        res.status(400).json({
-          success: false,
-          error: { message: 'Task must be started before checklist items can be edited.' },
-        });
         return;
       }
 
@@ -1083,14 +1066,6 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
-        return;
-      }
-
-      if (task.status === TaskStatus.TODO && !task.startedAt) {
-        res.status(400).json({
-          success: false,
-          error: { message: 'Task must be started before checklist items can be edited.' },
-        });
         return;
       }
 

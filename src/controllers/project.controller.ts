@@ -68,6 +68,11 @@ export class ProjectController {
               tasks: true,
             },
           },
+          tasks: {
+            select: {
+              assigneeId: true,
+            },
+          },
         },
         orderBy: { updatedAt: 'desc' },
       });
@@ -85,10 +90,24 @@ export class ProjectController {
 
           const progressPercentage = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 
+          const workingIds = new Set<string>();
+          for (const m of project.members) {
+            const isOwnerOrCreator = m.userId === project.creatorId || m.userId === project.ownerId || m.role === ProjectRole.OWNER;
+            if (!isOwnerOrCreator) {
+              workingIds.add(m.userId);
+            }
+          }
+          for (const t of project.tasks) {
+            if (t.assigneeId) {
+              workingIds.add(t.assigneeId);
+            }
+          }
+
           return {
             ...project,
             completedTasksCount: completedTasks,
             progress: progressPercentage,
+            assignedTeamCount: workingIds.size,
           };
         })
       );
@@ -127,7 +146,7 @@ export class ProjectController {
           tasks: {
             include: {
               assignee: {
-                select: { id: true, fullName: true, avatarUrl: true },
+                select: { id: true, fullName: true, avatarUrl: true, jobTitle: true, department: true },
               },
             },
             orderBy: { createdAt: 'desc' },
@@ -235,11 +254,12 @@ export class ProjectController {
       });
 
       // Add members if specified (validate they belong to this company)
-      let initialMemberIds: string[] = Array.from(new Set([operator.userId, ...(memberIds || [])]));
-      if (!operator.isSuperAdmin && memberIds && memberIds.length > 0) {
+      // Do not auto-add the project creator/owner as a team member unless they are working on tasks
+      let initialMemberIds: string[] = Array.from(new Set(memberIds || []));
+      if (!operator.isSuperAdmin && initialMemberIds.length > 0) {
         const validMembers = await prisma.user.findMany({
           where: {
-            id: { in: memberIds },
+            id: { in: initialMemberIds },
             OR: [
               { adminId: operator.userId },
               { id: operator.userId },
@@ -248,7 +268,6 @@ export class ProjectController {
           select: { id: true },
         });
         const validSet = new Set(validMembers.map((m) => m.id));
-        validSet.add(operator.userId);
         initialMemberIds = initialMemberIds.filter((id) => validSet.has(id));
       }
 
