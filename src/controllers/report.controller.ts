@@ -309,38 +309,16 @@ export class ReportController {
         return;
       }
 
-      // Determine task status based on review decision
-      let taskUpdate: any = {};
-      if (status === ReportStatus.APPROVED) {
-        const uncompletedChecklists = await prisma.taskChecklistItem.count({
-          where: { taskId: report.taskId, isCompleted: false },
-        });
-        if (uncompletedChecklists > 0) {
-          res.status(400).json({
-            success: false,
-            error: {
-              message: `Cannot approve report and complete task. All checklist items (${uncompletedChecklists} remaining) must be completed first.`,
-            },
-          });
-          return;
-        }
-        taskUpdate = {
-          status: TaskStatus.COMPLETED,
-          progress: 100,
-          completedAt: new Date(),
-        };
-      } else if (status === ReportStatus.CHANGES_REQUESTED) {
-        taskUpdate = {
-          status: TaskStatus.IN_PROGRESS,
-        };
-      } else if (status === ReportStatus.REJECTED) {
+      // Determine task status based on review decision (approving a report does NOT auto-complete the task)
+      let taskUpdate: any = null;
+      if (status === ReportStatus.CHANGES_REQUESTED || status === ReportStatus.REJECTED) {
         taskUpdate = {
           status: TaskStatus.IN_PROGRESS,
         };
       }
 
-      // Update report and task transactionally
-      const [updatedReport] = await prisma.$transaction([
+      // Update report (and task status if changes requested or rejected) transactionally
+      const txOps: any[] = [
         prisma.report.update({
           where: { id },
           data: {
@@ -353,11 +331,16 @@ export class ReportController {
             reviewer: { select: { id: true, fullName: true } },
           },
         }),
-        prisma.task.update({
-          where: { id: report.taskId },
-          data: taskUpdate,
-        }),
-      ]);
+      ];
+      if (taskUpdate) {
+        txOps.push(
+          prisma.task.update({
+            where: { id: report.taskId },
+            data: taskUpdate,
+          })
+        );
+      }
+      const [updatedReport] = await prisma.$transaction(txOps);
 
       // Notify report submitter
       const notifType =

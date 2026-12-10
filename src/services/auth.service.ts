@@ -10,6 +10,8 @@ export interface TokenPayload {
   role: Role;
   fullName: string;
   isSuperAdmin?: boolean;
+  isSupervisor?: boolean;
+  department?: string | null;
   adminId?: string | null;
 }
 

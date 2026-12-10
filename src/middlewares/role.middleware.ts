@@ -21,6 +21,26 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   next();
 }
 
+export function requireAdminOrSupervisor(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      error: { message: 'Authentication required' },
+    });
+    return;
+  }
+
+  if (req.user.role !== Role.ADMIN && !req.user.isSupervisor) {
+    res.status(403).json({
+      success: false,
+      error: { message: 'Access denied. Administrator or Department Supervisor privileges required.' },
+    });
+    return;
+  }
+
+  next();
+}
+
 export function requireRole(allowedRoles: Role[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     if (!req.user) {

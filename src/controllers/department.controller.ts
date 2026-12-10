@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
+import { getInvitationSupervisorMap, getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 import { Role } from '@prisma/client';
 
 export interface AuthenticatedRequest extends Request {
@@ -65,9 +66,15 @@ export class DepartmentController {
       });
 
       // 4. Combine registered users + pending invited members
+      const [userSupMap, invSupMap] = await Promise.all([
+        getUserSupervisorMap(workspaceUsers.map((u) => u.id)),
+        getInvitationSupervisorMap(pendingInvitations.map((inv) => inv.id)),
+      ]);
+
       const allMembers = [
         ...workspaceUsers.map((u) => ({
           ...u,
+          isSupervisor: userSupMap.get(u.id) ?? false,
           isPendingInvite: false,
         })),
         ...pendingInvitations
@@ -82,6 +89,7 @@ export class DepartmentController {
             status: 'PENDING',
             avatarUrl: null,
             role: 'USER',
+            isSupervisor: invSupMap.get(inv.id) ?? false,
             isPendingInvite: true,
           })),
       ];

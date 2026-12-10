@@ -425,6 +425,15 @@ export class TaskController {
         if (startDate !== undefined) updateData.startDate = startDate ? new Date(startDate) : null;
         if (progress !== undefined) updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
         if (status !== undefined) {
+          if (status !== TaskStatus.TODO && task.status === TaskStatus.TODO && !task.startedAt) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: 'Task must be started before changing its status.',
+              },
+            });
+            return;
+          }
           if (status === TaskStatus.COMPLETED) {
             if (task.status === TaskStatus.TODO && !task.startedAt) {
               res.status(400).json({
@@ -464,6 +473,13 @@ export class TaskController {
           updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
         }
         if (status !== undefined) {
+          if (status !== TaskStatus.TODO && task.status === TaskStatus.TODO && !task.startedAt) {
+            res.status(400).json({
+              success: false,
+              error: { message: 'Task must be started before changing its status.' },
+            });
+            return;
+          }
           // Users cannot directly mark tasks COMPLETED or CANCELLED (that requires Admin review/approval)
           if (status === TaskStatus.COMPLETED || status === TaskStatus.CANCELLED) {
             res.status(403).json({

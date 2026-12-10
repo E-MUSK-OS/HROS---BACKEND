@@ -158,6 +158,7 @@ model User {
   timezone                String         @default("UTC")
   notificationPreferences Json?          @default("{\"emailNotifications\":true,\"taskUpdates\":true,\"chatMessages\":true}")
   isSuperAdmin            Boolean        @default(false)
+  isSupervisor            Boolean        @default(false)
   userCode                String?        @unique
   userCodePrefix          String?
   deviceEmployeeId        String?        @db.VarChar(50)
@@ -221,6 +222,7 @@ model Invitation {
   email         String
   tokenHash     String           @unique
   role          Role             @default(USER)
+  isSupervisor  Boolean          @default(false)
   department    String?
   jobTitle      String?
   userCode      String?

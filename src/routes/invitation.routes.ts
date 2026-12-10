@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { InvitationController } from '../controllers/invitation.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
+import { requireAdmin, requireAdminOrSupervisor } from '../middlewares/role.middleware';
 import { invitationLimiter, authLimiter } from '../middlewares/rateLimiter.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
@@ -14,6 +14,7 @@ const createInvitationSchema = z.object({
   jobTitle: z.string().optional(),
   userCode: z.string().optional(),
   deviceEmployeeId: z.string().max(50).optional().nullable(),
+  isSupervisor: z.boolean().optional(),
 });
 
 const validateTokenSchema = z.object({
@@ -35,21 +36,21 @@ const acceptInvitationSchema = z.object({
   }, 'Date of Birth must be a valid date and cannot be in the future'),
 });
 
-// Admin-only endpoints
+// Admin & Supervisor endpoints
 router.post(
   '/',
   requireAuth,
-  requireAdmin,
+  requireAdminOrSupervisor,
   invitationLimiter,
   validateRequest({ body: createInvitationSchema }),
   InvitationController.createInvitation
 );
 
-router.get('/next-code', requireAuth, requireAdmin, InvitationController.getNextCode);
-router.get('/', requireAuth, requireAdmin, InvitationController.listInvitations);
-router.post('/:id/resend', requireAuth, requireAdmin, invitationLimiter, InvitationController.resendInvitation);
-router.post('/:id/cancel', requireAuth, requireAdmin, InvitationController.cancelInvitation);
-router.delete('/:id', requireAuth, requireAdmin, InvitationController.deleteInvitation);
+router.get('/next-code', requireAuth, requireAdminOrSupervisor, InvitationController.getNextCode);
+router.get('/', requireAuth, requireAdminOrSupervisor, InvitationController.listInvitations);
+router.post('/:id/resend', requireAuth, requireAdminOrSupervisor, invitationLimiter, InvitationController.resendInvitation);
+router.post('/:id/cancel', requireAuth, requireAdminOrSupervisor, InvitationController.cancelInvitation);
+router.delete('/:id', requireAuth, requireAdminOrSupervisor, InvitationController.deleteInvitation);
 
 // Public endpoints for recipient onboarding
 router.post(

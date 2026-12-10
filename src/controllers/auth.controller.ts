@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
 import { AuthService } from '../services/auth.service';
 import { EmailService } from '../services/email.service';
+import { ensureSupervisorSchema, getDepartmentSupervisor, getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
@@ -380,6 +381,7 @@ export class AuthController {
   // Login
   static async login(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureSupervisorSchema();
       const { email, password, otp } = req.body;
       const normalizedEmail = email.toLowerCase().trim();
 
@@ -562,12 +564,17 @@ export class AuthController {
         });
       }
 
+      const loginSupervisorMap = await getUserSupervisorMap([user.id]);
+      const isUserSupervisor = loginSupervisorMap.get(user.id) ?? false;
+
       const token = AuthService.generateToken({
         userId: user.id,
         email: user.email,
         role: user.role,
         fullName: user.fullName,
         isSuperAdmin,
+        isSupervisor: isUserSupervisor,
+        department: user.department,
         adminId: user.adminId,
       });
 
@@ -597,6 +604,7 @@ export class AuthController {
             userCodePrefix: user.userCodePrefix,
             role: user.role,
             isSuperAdmin,
+            isSupervisor: isUserSupervisor,
             department: user.department,
             jobTitle: user.jobTitle,
             avatarUrl: user.avatarUrl,
@@ -630,6 +638,8 @@ export class AuthController {
         });
         return;
       }
+
+      await ensureSupervisorSchema();
 
       const user = await prisma.user.findUnique({
         where: { id: req.user.userId },
@@ -689,11 +699,24 @@ export class AuthController {
         }),
       ]);
 
+      const meSupervisorMap = await getUserSupervisorMap([user.id]);
+      const isUserSupervisor = meSupervisorMap.get(user.id) ?? false;
+
+      let departmentSupervisor: { id: string; fullName: string; userCode: string | null; email: string; jobTitle: string | null } | null = null;
+      if (user.department && (user.adminId || user.role === Role.ADMIN)) {
+        const companyAdminId = user.role === Role.ADMIN ? user.id : user.adminId!;
+        departmentSupervisor = await getDepartmentSupervisor(companyAdminId, user.department);
+      }
+
       const token = AuthService.generateToken({
         userId: user.id,
         email: user.email,
         role: user.role,
         fullName: user.fullName,
+        isSuperAdmin: !!user.isSuperAdmin,
+        isSupervisor: isUserSupervisor,
+        department: user.department,
+        adminId: user.adminId,
       });
 
       res.json({
@@ -701,6 +724,8 @@ export class AuthController {
         data: {
           user: {
             ...user,
+            isSupervisor: isUserSupervisor,
+            departmentSupervisor,
             passwordChangeCount,
             lastPasswordChangedAt: lastPasswordChange?.createdAt || null,
           },

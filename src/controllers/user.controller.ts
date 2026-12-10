@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { UserCodeService } from '../services/userCode.service';
+import { getUserSupervisorMap, setUserSupervisor } from '../database/ensureSupervisorSchema';
+import { invalidateUserAuthCache } from '../middlewares/auth.middleware';
 import { AccountStatus, Role, ConversationType } from '@prisma/client';
 import { TokenPayload } from '../services/auth.service';
 import { ensureAttendanceSchema, normalizeDeviceEmployeeId } from '../database/ensureAttendanceSchema';
@@ -118,10 +120,12 @@ export class UserController {
             )
           : [];
       const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
+      const supervisorMap = await getUserSupervisorMap(memberIds);
       const enrichedMembers = members.map((m) => {
         const s = salaryMap.get(m.id);
         return {
           ...m,
+          isSupervisor: supervisorMap.get(m.id) ?? false,
           basicSalary: s ? Number(s.basicSalary) || 0 : 0,
           dailyHours: s ? Number(s.dailyHours) || 8 : 8,
           deviceEmployeeId: s?.deviceEmployeeId ?? null,
@@ -542,7 +546,7 @@ export class UserController {
       const id = req.params.id as string;
       const operator = req.user!;
       const adminId = operator.userId;
-      const { role, department, jobTitle, basicSalary, dailyHours, deviceEmployeeId } = req.body;
+      const { role, isSupervisor, department, jobTitle, basicSalary, dailyHours, deviceEmployeeId } = req.body;
 
       const targetUser = await prisma.user.findUnique({
         where: { id },
@@ -661,6 +665,12 @@ export class UserController {
           status: true,
         },
       });
+
+      if (isSupervisor !== undefined) {
+        const nextSupervisor = role === Role.ADMIN ? false : Boolean(isSupervisor);
+        await setUserSupervisor(id, nextSupervisor);
+      }
+      invalidateUserAuthCache(id);
 
       if (basicSalary !== undefined || dailyHours !== undefined) {
         const currentSalRows = await prisma.$queryRawUnsafe<Array<{ basicSalary: number; dailyHours: number }>>(

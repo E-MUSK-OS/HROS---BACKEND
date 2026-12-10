@@ -227,7 +227,7 @@ export class NotificationService {
             ? (params.metadata?.messageId
                 ? `chat-${params.metadata.conversationId}-${params.metadata.messageId}`
                 : `chat-${params.metadata.conversationId}`)
-            : `hros-${params.type.toLowerCase()}`,
+            : `notif-${notification.id}`,
           data: {
             notificationId: notification.id,
             type: params.type,
