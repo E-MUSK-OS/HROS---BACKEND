@@ -159,19 +159,7 @@ export class ReportController {
         return;
       }
 
-      // Check that all checklist items are completed before allowing report submission
-      const uncompletedChecklists = await prisma.taskChecklistItem.count({
-        where: { taskId, isCompleted: false },
-      });
-      if (uncompletedChecklists > 0) {
-        res.status(400).json({
-          success: false,
-          error: {
-            message: `Cannot submit report. All checklist items (${uncompletedChecklists} remaining) must be completed first.`,
-          },
-        });
-        return;
-      }
+      const isAssignee = task.assigneeId === user.userId;
 
       const parsedProgress = Math.min(100, Math.max(0, parseInt(progressReported, 10) || 0));
 
@@ -620,6 +608,13 @@ export class ReportController {
             completedAt: true,
             createdAt: true,
             updatedAt: true,
+            forwardHistory: true,
+            initialAssignee: {
+              select: { id: true, fullName: true },
+            },
+            assignee: {
+              select: { id: true, fullName: true },
+            },
             project: {
               select: { id: true, name: true },
             },
@@ -630,6 +625,9 @@ export class ReportController {
         prisma.report.findMany({
           where: { submitterId: userId },
           include: {
+            submitter: {
+              select: { id: true, fullName: true, userCode: true },
+            },
             task: {
               select: { id: true, title: true, project: { select: { id: true, name: true } } },
             },
@@ -641,6 +639,38 @@ export class ReportController {
           orderBy: { createdAt: 'desc' },
         }),
       ]);
+
+      // Fetch all reports across every task this user is assigned to or contributed to (so forwarded handoff reports show together)
+      const relatedTaskIds = Array.from(
+        new Set([...tasks.map((t) => t.id), ...reports.map((r) => r.taskId).filter(Boolean)])
+      );
+      const allTaskReports =
+        relatedTaskIds.length > 0
+          ? await prisma.report.findMany({
+              where: { taskId: { in: relatedTaskIds } },
+              include: {
+                submitter: {
+                  select: { id: true, fullName: true, userCode: true },
+                },
+                task: {
+                  select: {
+                    id: true,
+                    title: true,
+                    status: true,
+                    forwardHistory: true,
+                    initialAssignee: { select: { id: true, fullName: true } },
+                    assignee: { select: { id: true, fullName: true } },
+                    project: { select: { id: true, name: true } },
+                  },
+                },
+                reviewer: {
+                  select: { id: true, fullName: true },
+                },
+                evidence: true,
+              },
+              orderBy: { createdAt: 'asc' },
+            })
+          : [];
 
       const now = new Date();
       const startOfDay = new Date(now);
@@ -772,6 +802,7 @@ export class ReportController {
           monthlyTrend,
           tasks,
           reports,
+          allTaskReports,
         },
       });
     } catch (error) {

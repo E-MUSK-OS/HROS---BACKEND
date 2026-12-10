@@ -1727,30 +1727,34 @@ export class MasterAdminController {
         },
       });
 
-      SocketService.broadcastToAll('new_announcement', announcement);
-
-      // Dispatch in-app & push notifications to all platform users
-      prisma.user.findMany({
+      // Master Admin announcements are delivered exclusively to active Company Admins (not regular users)
+      const activeAdmins = await prisma.user.findMany({
         where: {
+          role: Role.ADMIN,
+          isSuperAdmin: false,
           status: 'ACTIVE',
           isApproved: true,
         },
         select: { id: true },
-      }).then((allActiveUsers) => {
-        const recipientIds = allActiveUsers.map((u) => u.id);
-        if (recipientIds.length > 0) {
-          NotificationService.notifyMany(recipientIds, {
-            title: `📢 Announcement: ${announcement.title}`,
-            message: announcement.content.slice(0, 150) + (announcement.content.length > 150 ? '...' : ''),
-            type: NotificationType.ANNOUNCEMENT,
-            link: '/announcements',
-            priority: announcement.priority === 'URGENT' ? 'URGENT' : 'NORMAL',
-            metadata: { announcementId: announcement.id },
-          }).catch((err) => {
-            console.warn('[Broadcast Announcement Notification Error]:', err.message);
-          });
-        }
-      }).catch(() => {});
+      });
+
+      const recipientIds = activeAdmins.map((u) => u.id);
+      for (const adminId of recipientIds) {
+        SocketService.notifyUser(adminId, 'new_announcement', announcement);
+      }
+
+      if (recipientIds.length > 0) {
+        NotificationService.notifyMany(recipientIds, {
+          title: `📢 Announcement: ${announcement.title}`,
+          message: announcement.content.slice(0, 150) + (announcement.content.length > 150 ? '...' : ''),
+          type: NotificationType.ANNOUNCEMENT,
+          link: '/announcements',
+          priority: announcement.priority === 'URGENT' ? 'URGENT' : 'NORMAL',
+          metadata: { announcementId: announcement.id },
+        }).catch((err) => {
+          console.warn('[Broadcast Announcement Notification Error]:', err.message);
+        });
+      }
 
       await AuditService.log({
         actorId: req.user!.userId,

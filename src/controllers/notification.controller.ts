@@ -14,6 +14,42 @@ export class NotificationController {
     return where;
   }
 
+  private static async cleanupSeenChatNotifications(userId: string): Promise<void> {
+    await prisma.notification
+      .deleteMany({
+        where: {
+          userId,
+          type: NotificationType.CHAT_MESSAGE,
+          isRead: true,
+        },
+      })
+      .catch(() => {});
+
+    const memberships = await prisma.conversationMembership.findMany({
+      where: { userId, lastReadAt: { not: null } },
+      select: { conversationId: true, lastReadAt: true },
+    });
+
+    const seenConditions = memberships
+      .filter((m) => m.lastReadAt)
+      .map((m) => ({
+        link: { contains: m.conversationId },
+        createdAt: { lte: m.lastReadAt! },
+      }));
+
+    if (seenConditions.length > 0) {
+      await prisma.notification
+        .deleteMany({
+          where: {
+            userId,
+            type: NotificationType.CHAT_MESSAGE,
+            OR: seenConditions,
+          },
+        })
+        .catch(() => {});
+    }
+  }
+
   // Lightweight single-roundtrip badge counts for Sidebar & TopNav
   static async getBadgeCounts(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -22,6 +58,7 @@ export class NotificationController {
       const role = req.user!.role;
       const adminId = (req.user as any).adminId as string | undefined | null;
 
+      await NotificationController.cleanupSeenChatNotifications(userId);
       const unreadWhere = NotificationController.getUnreadWhere(userId, isSuperAdmin);
 
       // Build announcement visibility filter matching AnnouncementController.listAnnouncements
@@ -34,11 +71,9 @@ export class NotificationController {
         } else {
           announcementAnd.push({ status: 'PUBLISHED' });
           if (adminId) {
-            announcementAnd.push({
-              OR: [{ authorId: adminId }, { author: { isSuperAdmin: true } }],
-            });
+            announcementAnd.push({ authorId: adminId });
           } else {
-            announcementAnd.push({ author: { isSuperAdmin: true } });
+            announcementAnd.push({ id: '__none__' });
           }
         }
       }
@@ -119,38 +154,7 @@ export class NotificationController {
       }
 
       // Automatically clean up any seen or read CHAT_MESSAGE notifications for this user
-      await prisma.notification.deleteMany({
-        where: {
-          userId,
-          type: NotificationType.CHAT_MESSAGE,
-          isRead: true,
-        },
-      }).catch(() => {});
-
-      // Also clean up any CHAT_MESSAGE notifications whose conversation has already been seen (single batched query)
-      const memberships = await prisma.conversationMembership.findMany({
-        where: { userId, lastReadAt: { not: null } },
-        select: { conversationId: true, lastReadAt: true },
-      });
-
-      const seenConditions = memberships
-        .filter((m) => m.lastReadAt)
-        .map((m) => ({
-          link: { contains: m.conversationId },
-          createdAt: { lte: m.lastReadAt! },
-        }));
-
-      if (seenConditions.length > 0) {
-        await prisma.notification
-          .deleteMany({
-            where: {
-              userId,
-              type: NotificationType.CHAT_MESSAGE,
-              OR: seenConditions,
-            },
-          })
-          .catch(() => {});
-      }
+      await NotificationController.cleanupSeenChatNotifications(userId);
 
       const unreadWhere = NotificationController.getUnreadWhere(userId, isSuperAdmin);
 
