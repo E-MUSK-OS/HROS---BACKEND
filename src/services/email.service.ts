@@ -291,7 +291,6 @@ export class EmailService {
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -385,7 +384,6 @@ Sent by HROS | Team Workspace & Task Management
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -464,7 +462,6 @@ Sent by HROS
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -624,7 +621,6 @@ Sent by HROS Security & Workspace Governance
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -739,7 +735,6 @@ Note: The user cannot log in until you grant permission.
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>

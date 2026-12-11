@@ -26,9 +26,11 @@ export class ProjectController {
             ],
           });
         } else {
-          // Regular user: projects where they are an active member OR have tasks assigned
+          // Regular user / Supervisor: projects they created/own OR are a member OR have tasks assigned
           andConditions.push({
             OR: [
+              { creatorId: user.userId },
+              { ownerId: user.userId },
               { members: { some: { userId: user.userId } } },
               { tasks: { some: { assigneeId: user.userId } } },
             ],
@@ -211,6 +213,16 @@ export class ProjectController {
     try {
       const { name, description, status, startDate, targetEndDate, ownerId, memberIds } = req.body;
       const operator = req.user!;
+      const isCallerSupervisor = operator.role !== Role.ADMIN && !operator.isSuperAdmin && Boolean(operator.isSupervisor);
+      const workspaceAdminId = operator.role === Role.ADMIN ? operator.userId : (operator.adminId || operator.userId);
+
+      if (isCallerSupervisor && !operator.department?.trim()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Your account must be assigned to a department to create a department project.' },
+        });
+        return;
+      }
 
       // Validate ownerId belongs to this admin's company if provided
       if (ownerId && !operator.isSuperAdmin) {
@@ -218,8 +230,8 @@ export class ProjectController {
           where: {
             id: ownerId,
             OR: [
-              { adminId: operator.userId },
-              { id: operator.userId },
+              { adminId: workspaceAdminId },
+              { id: workspaceAdminId },
             ],
           },
         });
@@ -261,13 +273,23 @@ export class ProjectController {
           where: {
             id: { in: initialMemberIds },
             OR: [
-              { adminId: operator.userId },
-              { id: operator.userId },
+              { adminId: workspaceAdminId },
+              { id: workspaceAdminId },
             ],
+            ...(isCallerSupervisor && operator.department
+              ? { department: { equals: operator.department.trim(), mode: 'insensitive' } }
+              : {}),
           },
           select: { id: true },
         });
         const validSet = new Set(validMembers.map((m) => m.id));
+        if (isCallerSupervisor && initialMemberIds.some((id) => !validSet.has(id))) {
+          res.status(403).json({
+            success: false,
+            error: { message: 'Supervisors can only assign members from their own department.' },
+          });
+          return;
+        }
         initialMemberIds = initialMemberIds.filter((id) => validSet.has(id));
       }
 
@@ -383,14 +405,20 @@ export class ProjectController {
           return;
         }
 
-        // Verify member IDs belong to this company
+        const isCallerSupervisor = operator.role !== Role.ADMIN && Boolean(operator.isSupervisor);
+        const workspaceAdminId = operator.role === Role.ADMIN ? operator.userId : (operator.adminId || operator.userId);
+
+        // Verify member IDs belong to this company (and department if Supervisor)
         const validMembers = await prisma.user.findMany({
           where: {
             id: { in: userIds },
             OR: [
-              { adminId: operator.userId },
-              { id: operator.userId },
+              { adminId: workspaceAdminId },
+              { id: workspaceAdminId },
             ],
+            ...(isCallerSupervisor && operator.department
+              ? { department: { equals: operator.department.trim(), mode: 'insensitive' } }
+              : {}),
           },
           select: { id: true },
         });
@@ -399,7 +427,11 @@ export class ProjectController {
         if (invalid.length > 0) {
           res.status(400).json({
             success: false,
-            error: { message: 'Cannot add team members that do not belong to your company.' },
+            error: {
+              message: isCallerSupervisor
+                ? 'Supervisors can only add team members from their own department.'
+                : 'Cannot add team members that do not belong to your company.',
+            },
           });
           return;
         }

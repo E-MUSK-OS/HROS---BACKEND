@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { TaskController } from '../controllers/task.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
 
@@ -39,7 +38,7 @@ router.use(requireAuth);
 
 router.get('/', TaskController.listTasks);
 router.get('/:id', TaskController.getTask);
-router.post('/', requireAdmin, validateRequest({ body: createTaskSchema }), TaskController.createTask);
+router.post('/', validateRequest({ body: createTaskSchema }), TaskController.createTask);
 router.put('/:id', validateRequest({ body: updateTaskSchema }), TaskController.updateTask);
 router.post('/:id/start', TaskController.startTask);
 router.post('/:id/undo-start', TaskController.undoStartTask);

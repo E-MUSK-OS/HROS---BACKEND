@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
 import { SocketService } from '../services/socket.service';
+import { getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 import { NotificationService } from '../services/notification.service';
 import { ConversationType, NotificationType, Role, Prisma } from '@prisma/client';
 
@@ -60,10 +61,23 @@ export class ConversationController {
         unreadMap.set(row.conversationId, Number(row.unreadCount || 0));
       }
 
+      const participantIds = Array.from(
+        new Set(conversations.flatMap((c) => c.memberships.map((m) => m.user.id)))
+      );
+      const supMap = await getUserSupervisorMap(participantIds);
+
       const conversationsWithUnread = conversations.map((c) => {
         const unreadCount = unreadMap.get(c.id) || 0;
 
-        const otherMembers = c.memberships.filter((m) => m.userId !== userId);
+        const enrichedMemberships = c.memberships.map((m) => ({
+          ...m,
+          user: {
+            ...m.user,
+            isSupervisor: supMap.get(m.user.id) ?? false,
+          },
+        }));
+
+        const otherMembers = enrichedMemberships.filter((m) => m.userId !== userId);
         const lastMsg = c.messages?.[0];
         let updatedMessages = c.messages;
         if (lastMsg) {
@@ -85,6 +99,7 @@ export class ConversationController {
 
         return {
           ...c,
+          memberships: enrichedMemberships,
           messages: updatedMessages,
           unreadCount,
         };
@@ -1354,10 +1369,19 @@ export class ConversationController {
   // Create a new group conversation
   static async createGroupConversation(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin) {
+      const isCallerSupervisor = req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && Boolean(req.user!.isSupervisor);
+      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor) {
         res.status(403).json({
           success: false,
-          error: { message: 'Only administrators can create group channels.' },
+          error: { message: 'Only administrators or department supervisors can create group channels.' },
+        });
+        return;
+      }
+
+      if (isCallerSupervisor && !req.user!.department?.trim()) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Your account must be assigned to a department to create a department group.' },
         });
         return;
       }
@@ -1386,14 +1410,31 @@ export class ConversationController {
         return;
       }
 
-      // Verify users exist and are active
+      // Verify users exist and are active (and belong to supervisor's department if supervisor)
       const validUsers = await prisma.user.findMany({
         where: {
           id: { in: uniqueMemberIds },
           status: { not: 'SUSPENDED' },
         },
-        select: { id: true },
+        select: { id: true, department: true, role: true },
       });
+
+      if (isCallerSupervisor) {
+        const supDept = req.user!.department!.trim().toLowerCase();
+        const outsideDept = validUsers.filter(
+          (u) =>
+            u.id !== currentUserId &&
+            u.role !== Role.ADMIN &&
+            (u.department || '').trim().toLowerCase() !== supDept
+        );
+        if (outsideDept.length > 0) {
+          res.status(403).json({
+            success: false,
+            error: { message: 'Supervisors can only create group chats with Admin or users of their own department.' },
+          });
+          return;
+        }
+      }
 
       const validUserIds = validUsers.map((u) => u.id);
       if (!validUserIds.includes(currentUserId)) {
@@ -1431,16 +1472,28 @@ export class ConversationController {
         },
       });
 
+      const supMap = await getUserSupervisorMap(validUserIds);
+      const enrichedConversation = {
+        ...conversation,
+        memberships: conversation.memberships.map((m) => ({
+          ...m,
+          user: {
+            ...m.user,
+            isSupervisor: supMap.get(m.user.id) ?? false,
+          },
+        })),
+      };
+
       // Notify all other members about the new group conversation
       for (const uid of validUserIds) {
         if (uid !== currentUserId) {
-          SocketService.notifyUser(uid, 'new_conversation', conversation);
+          SocketService.notifyUser(uid, 'new_conversation', enrichedConversation);
         }
       }
 
       res.status(201).json({
         success: true,
-        data: { conversation },
+        data: { conversation: enrichedConversation },
       });
     } catch (error) {
       next(error);
@@ -1450,10 +1503,11 @@ export class ConversationController {
   // Add members to an existing group conversation
   static async addMembers(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin) {
+      const isCallerSupervisor = req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && Boolean(req.user!.isSupervisor);
+      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor) {
         res.status(403).json({
           success: false,
-          error: { message: 'Only administrators can add members to group channels.' },
+          error: { message: 'Only administrators or department supervisors can add members to group channels.' },
         });
         return;
       }
@@ -1489,8 +1543,22 @@ export class ConversationController {
       if (newMemberIds.length > 0) {
         const addedUsers = await prisma.user.findMany({
           where: { id: { in: newMemberIds } },
-          select: { id: true, fullName: true },
+          select: { id: true, fullName: true, department: true, role: true },
         });
+
+        if (isCallerSupervisor) {
+          const supDept = (req.user!.department || '').trim().toLowerCase();
+          const outsideDept = addedUsers.filter(
+            (u) => u.role !== Role.ADMIN && (u.department || '').trim().toLowerCase() !== supDept
+          );
+          if (outsideDept.length > 0) {
+            res.status(403).json({
+              success: false,
+              error: { message: 'Supervisors can only add Admin or users from their own department.' },
+            });
+            return;
+          }
+        }
 
         await prisma.conversationMembership.createMany({
           data: newMemberIds.map((uid: string) => ({

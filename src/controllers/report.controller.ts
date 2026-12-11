@@ -4,6 +4,7 @@ import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { ReportStatus, TaskStatus, TaskPriority, Role, NotificationType, AccountStatus } from '@prisma/client';
+import { getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 
 export class ReportController {
   // List reports (Company Admin sees company reports; User sees reports they submitted)
@@ -15,7 +16,10 @@ export class ReportController {
 
       const andConditions: any[] = [];
 
-      // Multi-tenant Company Isolation
+      // Visibility Isolation:
+      // - Company Admin sees all reports in their company
+      // - Department Supervisor sees reports for tasks they provided, their department members' tasks, or their own
+      // - Regular user sees their own submitted reports or reports for tasks they assigned
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
           andConditions.push({
@@ -25,8 +29,26 @@ export class ReportController {
               { task: { project: { creatorId: user.userId } } },
             ],
           });
+        } else if (user.isSupervisor && user.department && user.adminId) {
+          andConditions.push({
+            OR: [
+              { task: { creatorId: user.userId } },
+              { submitterId: user.userId },
+              {
+                submitter: {
+                  adminId: user.adminId,
+                  department: { equals: user.department.trim(), mode: 'insensitive' },
+                },
+              },
+            ],
+          });
         } else {
-          andConditions.push({ submitterId: user.userId });
+          andConditions.push({
+            OR: [
+              { submitterId: user.userId },
+              { task: { creatorId: user.userId } },
+            ],
+          });
         }
       }
 
@@ -94,14 +116,13 @@ export class ReportController {
         return;
       }
 
-      // Multi-tenant Company Authorization Check:
+      // Visibility Authorization Check:
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
           const belongsToCompany =
             report.submitter?.adminId === user.userId ||
             report.task?.creatorId === user.userId ||
             report.task?.project?.creatorId === user.userId;
-
           if (!belongsToCompany) {
             res.status(403).json({
               success: false,
@@ -109,7 +130,20 @@ export class ReportController {
             });
             return;
           }
-        } else if (report.submitterId !== user.userId) {
+        } else if (user.isSupervisor && user.department && user.adminId) {
+          const isAllowed =
+            report.task?.creatorId === user.userId ||
+            report.submitterId === user.userId ||
+            (report.submitter?.adminId === user.adminId &&
+              (report.submitter?.department || '').trim().toLowerCase() === user.department.trim().toLowerCase());
+          if (!isAllowed) {
+            res.status(403).json({
+              success: false,
+              error: { message: 'Access denied. You do not have permission to view this report.' },
+            });
+            return;
+          }
+        } else if (report.submitterId !== user.userId && report.task?.creatorId !== user.userId) {
           res.status(403).json({
             success: false,
             error: { message: 'Access denied. You do not have permission to view this report.' },
@@ -196,38 +230,19 @@ export class ReportController {
         }),
       ]);
 
-      // Notify Workspace Company Admin (if submitter is not the admin; NEVER notify Master Admin)
-      const submitterUser = await prisma.user.findUnique({
-        where: { id: user.userId },
-        select: { adminId: true },
-      });
-
-      let targetAdminId = submitterUser?.adminId;
-
-      if (!targetAdminId && task.creatorId) {
-        const creator = await prisma.user.findUnique({
-          where: { id: task.creatorId },
-          select: { id: true, role: true, isSuperAdmin: true },
+      // Notify respective task provider (Admin if Admin created task, Supervisor if Supervisor created task)
+      let targetProviderId = task.creatorId || null;
+      if (!targetProviderId) {
+        const submitterUser = await prisma.user.findUnique({
+          where: { id: user.userId },
+          select: { adminId: true },
         });
-        if (creator && creator.role === Role.ADMIN && !creator.isSuperAdmin) {
-          targetAdminId = creator.id;
-        }
+        targetProviderId = submitterUser?.adminId || null;
       }
 
-      if (!targetAdminId) {
-        const workspaceAdmin = await prisma.user.findFirst({
-          where: {
-            role: Role.ADMIN,
-            isSuperAdmin: false,
-            isDeleted: false,
-          },
-        });
-        targetAdminId = workspaceAdmin?.id;
-      }
-
-      if (targetAdminId && targetAdminId !== user.userId) {
+      if (targetProviderId && targetProviderId !== user.userId) {
         await NotificationService.create({
-          userId: targetAdminId,
+          userId: targetProviderId,
           actorId: user.userId,
           title: 'Report Submitted For Review',
           message: `${user.fullName} submitted report "${report.title}" for task "${task.title}".`,
@@ -277,20 +292,13 @@ export class ReportController {
         return;
       }
 
-      // Multi-tenant check: Company Admin can only review reports of their company
-      if (!user.isSuperAdmin) {
-        const belongsToCompany =
-          report.submitter?.adminId === user.userId ||
-          report.task?.creatorId === user.userId ||
-          report.task?.project?.creatorId === user.userId;
-
-        if (!belongsToCompany) {
-          res.status(403).json({
-            success: false,
-            error: { message: 'Access denied. You can only review reports for tasks within your company.' },
-          });
-          return;
-        }
+      // Task Provider check: only the task creator (Admin or Supervisor) can review reports for their task
+      if (!user.isSuperAdmin && report.task?.creatorId !== user.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. Only the task provider can review reports for this task.' },
+        });
+        return;
       }
 
       if (report.submitterId === user.userId) {
@@ -399,6 +407,16 @@ export class ReportController {
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
           andConditions.push({ adminId: user.userId });
+        } else if (user.isSupervisor && user.department && user.adminId) {
+          andConditions.push({
+            OR: [
+              { id: user.userId },
+              {
+                adminId: user.adminId,
+                department: { equals: user.department.trim(), mode: 'insensitive' },
+              },
+            ],
+          });
         } else {
           andConditions.push({ id: user.userId });
         }
@@ -422,6 +440,7 @@ export class ReportController {
         });
       }
 
+      const isCallerSupervisor = !user.isSuperAdmin && user.role !== Role.ADMIN && Boolean(user.isSupervisor);
       const rawUsers = await prisma.user.findMany({
         where: { AND: andConditions },
         select: {
@@ -436,6 +455,7 @@ export class ReportController {
           avatarUrl: true,
           createdAt: true,
           assignedTasks: {
+            where: isCallerSupervisor ? { creatorId: user.userId } : undefined,
             select: {
               id: true,
               status: true,
@@ -445,6 +465,7 @@ export class ReportController {
           submittedReports: {
             where: {
               status: { in: [ReportStatus.SUBMITTED, ReportStatus.UNDER_REVIEW] },
+              ...(isCallerSupervisor ? { task: { creatorId: user.userId } } : {}),
             },
             select: { id: true },
           },
@@ -457,6 +478,7 @@ export class ReportController {
         orderBy: { fullName: 'asc' },
       });
 
+      const userSupMap = await getUserSupervisorMap(rawUsers.map((u) => u.id));
       const now = new Date();
       const users = rawUsers.map((u) => {
         const tasks = u.assignedTasks || [];
@@ -499,6 +521,7 @@ export class ReportController {
           email: u.email,
           userCode: u.userCode,
           role: u.role,
+          isSupervisor: userSupMap.get(u.id) ?? false,
           status: u.status,
           department: u.department,
           jobTitle: u.jobTitle,
@@ -562,11 +585,20 @@ export class ReportController {
         return;
       }
 
-      // Company authorization check
+      // Company & Supervisor department authorization check
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
           const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId;
           if (!belongs) {
+            res.status(403).json({ success: false, error: { message: 'Access denied.' } });
+            return;
+          }
+        } else if (user.isSupervisor && user.department && user.adminId) {
+          const isSameDept =
+            targetUser.id === user.userId ||
+            (targetUser.adminId === user.adminId &&
+              (targetUser.department || '').trim().toLowerCase() === user.department.trim().toLowerCase());
+          if (!isSameDept) {
             res.status(403).json({ success: false, error: { message: 'Access denied.' } });
             return;
           }
@@ -576,9 +608,14 @@ export class ReportController {
         }
       }
 
-      const [tasks, reports] = await Promise.all([
+      const isSupervisorViewingOther =
+        !user.isSuperAdmin && user.role !== Role.ADMIN && Boolean(user.isSupervisor) && targetUser.id !== user.userId;
+
+      const [rawTasks, reports] = await Promise.all([
         prisma.task.findMany({
-          where: { assigneeId: userId },
+          where: {
+            assigneeId: userId,
+          },
           select: {
             id: true,
             title: true,
@@ -591,6 +628,10 @@ export class ReportController {
             completedAt: true,
             createdAt: true,
             updatedAt: true,
+            creatorId: true,
+            creator: {
+              select: { id: true, fullName: true, role: true },
+            },
             forwardHistory: true,
             initialAssignee: {
               select: { id: true, fullName: true },
@@ -606,13 +647,21 @@ export class ReportController {
           orderBy: { updatedAt: 'desc' },
         }),
         prisma.report.findMany({
-          where: { submitterId: userId },
+          where: {
+            submitterId: userId,
+          },
           include: {
             submitter: {
               select: { id: true, fullName: true, userCode: true },
             },
             task: {
-              select: { id: true, title: true, project: { select: { id: true, name: true } } },
+              select: {
+                id: true,
+                title: true,
+                creatorId: true,
+                creator: { select: { id: true, fullName: true, role: true } },
+                project: { select: { id: true, name: true } },
+              },
             },
             reviewer: {
               select: { id: true, fullName: true },
@@ -623,14 +672,25 @@ export class ReportController {
         }),
       ]);
 
-      // Fetch all reports across every task this user is assigned to or contributed to (so forwarded handoff reports show together)
+      const creatorIds = Array.from(new Set(rawTasks.map((t) => t.creatorId).filter(Boolean)));
+      const creatorSupMap = await getUserSupervisorMap(creatorIds);
+      const tasks = rawTasks.map((t) => ({
+        ...t,
+        creator: t.creator
+          ? { ...t.creator, isSupervisor: creatorSupMap.get(t.creator.id) ?? false }
+          : null,
+      }));
+
+      // Fetch all reports across every task this user is assigned to or contributed to (visible to both Admin & Supervisor; review button stays restricted to task assignor)
       const relatedTaskIds = Array.from(
         new Set([...tasks.map((t) => t.id), ...reports.map((r) => r.taskId).filter(Boolean)])
       );
       const allTaskReports =
         relatedTaskIds.length > 0
           ? await prisma.report.findMany({
-              where: { taskId: { in: relatedTaskIds } },
+              where: {
+                taskId: { in: relatedTaskIds },
+              },
               include: {
                 submitter: {
                   select: { id: true, fullName: true, userCode: true },
@@ -639,6 +699,7 @@ export class ReportController {
                   select: {
                     id: true,
                     title: true,
+                    creatorId: true,
                     status: true,
                     forwardHistory: true,
                     initialAssignee: { select: { id: true, fullName: true } },

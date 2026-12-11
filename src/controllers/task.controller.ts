@@ -4,6 +4,7 @@ import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { TaskStatus, TaskPriority, Role, NotificationType } from '@prisma/client';
+import { getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 
 const TASK_FULL_INCLUDE = {
   project: {
@@ -72,10 +73,11 @@ export class TaskController {
       // Multi-tenant Company Isolation
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
-          // Company Admin: only tasks belonging to this admin's workspace
+          // Company Admin: sees all tasks in their company (review/approve remains restricted to task.creatorId)
           conditions.push({
             OR: [
               { creatorId: user.userId },
+              { assigneeId: user.userId },
               { assignee: { adminId: user.userId } },
               { project: { creatorId: user.userId } },
               { project: { ownerId: user.userId } },
@@ -84,10 +86,19 @@ export class TaskController {
           if (assigneeId && assigneeId !== 'undefined') {
             conditions.push({ assigneeId });
           }
-        } else {
-          // Regular user: tasks assigned to them OR in projects they belong to
+        } else if (user.isSupervisor) {
+          // Department Supervisor: tasks they created/provided OR tasks assigned to them
           conditions.push({
             OR: [
+              { creatorId: user.userId },
+              { assigneeId: user.userId },
+            ],
+          });
+        } else {
+          // Regular user: tasks they created/assigned OR tasks assigned to them OR in projects they belong to
+          conditions.push({
+            OR: [
+              { creatorId: user.userId },
               { assigneeId: user.userId },
               {
                 project: {
@@ -182,6 +193,7 @@ export class TaskController {
         if (user.role === Role.ADMIN) {
           const belongsToCompany =
             task.creatorId === user.userId ||
+            task.assigneeId === user.userId ||
             task.assignee?.adminId === user.userId ||
             task.project?.creatorId === user.userId ||
             task.project?.ownerId === user.userId;
@@ -192,10 +204,12 @@ export class TaskController {
             });
             return;
           }
+        } else if (user.isSupervisor) {
         } else {
+          const isCreator = task.creatorId === user.userId;
           const isAssignee = task.assigneeId === user.userId;
           const isProjectMember = task.project?.members.some((m) => m.userId === user.userId);
-          if (!isAssignee && !isProjectMember) {
+          if (!isCreator && !isAssignee && !isProjectMember) {
             res.status(403).json({
               success: false,
               error: { message: 'Access denied. You do not have permission to view this task.' },
@@ -219,27 +233,51 @@ export class TaskController {
     try {
       const { title, description, projectId, assigneeId, priority, dueDate, startDate, checklists } = req.body;
       const operator = req.user!;
+      const isOperatorAdmin = operator.role === Role.ADMIN;
+      const workspaceAdminId = isOperatorAdmin ? operator.userId : (operator.adminId || operator.userId);
 
-      // Company isolation: verify assignee belongs to company and is not an administrator
+      // Verify assignee belongs to company and follows assignment rules:
+      // - Admin can assign to any workspace member
+      // - Non-admin (Supervisor or regular User) can assign to their own department users, Admins, or Supervisors
       if (assigneeId && !operator.isSuperAdmin) {
         const targetAssignee = await prisma.user.findFirst({
           where: {
             id: assigneeId,
-            role: { not: Role.ADMIN },
             isSuperAdmin: false,
-            adminId: operator.userId,
+            OR: [
+              { adminId: workspaceAdminId },
+              { id: workspaceAdminId },
+            ],
           },
+          select: { id: true, role: true, department: true },
         });
         if (!targetAssignee) {
           res.status(400).json({
             success: false,
-            error: { message: 'Tasks can only be assigned to workspace team members, not administrators.' },
+            error: { message: 'Tasks can only be assigned to members of your company.' },
           });
           return;
         }
+        if (!isOperatorAdmin) {
+          const supMap = await getUserSupervisorMap([targetAssignee.id]);
+          const isTargetSupervisor = supMap.get(targetAssignee.id) ?? false;
+          const isTargetAdmin = targetAssignee.role === Role.ADMIN;
+          const sameDept =
+            Boolean(operator.department?.trim()) &&
+            (targetAssignee.department || '').trim().toLowerCase() === operator.department!.trim().toLowerCase();
+          if (!isTargetAdmin && !isTargetSupervisor && !sameDept) {
+            res.status(403).json({
+              success: false,
+              error: {
+                message: 'You can only assign tasks to users in your own department, a Supervisor, or an Admin.',
+              },
+            });
+            return;
+          }
+        }
       }
 
-      // Company isolation: verify project belongs to company
+      // Company & Membership isolation: verify project belongs to company/operator
       if (projectId && !operator.isSuperAdmin) {
         const project = await prisma.project.findFirst({
           where: {
@@ -247,13 +285,15 @@ export class TaskController {
             OR: [
               { creatorId: operator.userId },
               { ownerId: operator.userId },
+              { members: { some: { userId: operator.userId } } },
+              ...(isOperatorAdmin ? [{ creator: { adminId: operator.userId } }] : []),
             ],
           },
         });
         if (!project) {
           res.status(400).json({
             success: false,
-            error: { message: 'Project must belong to your company.' },
+            error: { message: 'Project must be one you belong to or created.' },
           });
           return;
         }
@@ -366,46 +406,37 @@ export class TaskController {
         return;
       }
 
-      const isAdmin = user.role === Role.ADMIN;
+      const isProvider = task.creatorId === user.userId;
+      const isAdmin = isProvider;
       const isAssignee = task.assigneeId === user.userId;
+      const workspaceAdminId = user.role === Role.ADMIN ? user.userId : (user.adminId || user.userId);
 
-      if (!isAdmin && !isAssignee) {
+      if (!isProvider && !isAssignee) {
         res.status(403).json({
           success: false,
-          error: { message: 'Permission denied. Only Admin or task assignee can update this task.' },
+          error: { message: 'Permission denied. Only the task assignor or task assignee can update this task.' },
         });
         return;
       }
 
-      // Company isolation: Company Admin can only update tasks within their authorized company
-      if (!user.isSuperAdmin && isAdmin) {
-        const belongsToCompany =
-          task.creatorId === user.userId ||
-          task.assignee?.adminId === user.userId ||
-          task.project?.creatorId === user.userId ||
-          task.project?.ownerId === user.userId;
-        if (!belongsToCompany) {
-          res.status(403).json({
-            success: false,
-            error: { message: 'Access denied. You can only update tasks belonging to your company.' },
-          });
-          return;
-        }
-
+      // Only the task assignor (creatorId) can edit task fields, reassign, or approve/complete
+      if (!user.isSuperAdmin && isProvider) {
         if (assigneeId && assigneeId !== task.assigneeId) {
           const validAssignee = await prisma.user.findFirst({
             where: {
               id: assigneeId,
               OR: [
-                { adminId: user.userId },
-                { id: user.userId },
+                { adminId: workspaceAdminId },
+                { id: workspaceAdminId },
               ],
             },
           });
           if (!validAssignee) {
             res.status(400).json({
               success: false,
-              error: { message: 'Assigned employee must belong to your company.' },
+              error: {
+                message: 'Assigned employee must belong to your company.',
+              },
             });
             return;
           }

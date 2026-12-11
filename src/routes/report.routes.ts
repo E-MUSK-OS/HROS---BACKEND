@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { ReportController } from '../controllers/report.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
 
@@ -37,6 +36,6 @@ router.get('/user-summaries', ReportController.getUserSummaries);
 router.get('/user-summaries/:userId', ReportController.getUserReportDetail);
 router.get('/:id', ReportController.getReport);
 router.post('/', validateRequest({ body: submitReportSchema }), ReportController.submitReport);
-router.post('/:id/review', requireAdmin, validateRequest({ body: reviewReportSchema }), ReportController.reviewReport);
+router.post('/:id/review', validateRequest({ body: reviewReportSchema }), ReportController.reviewReport);
 
 export default router;

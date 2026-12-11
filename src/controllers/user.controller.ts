@@ -970,9 +970,15 @@ export class UserController {
         orderBy: { fullName: 'asc' },
       });
 
+      const supMap = await getUserSupervisorMap(users.map((u) => u.id));
+      const enrichedUsers = users.map((u) => ({
+        ...u,
+        isSupervisor: supMap.get(u.id) ?? false,
+      }));
+
       res.json({
         success: true,
-        data: { users },
+        data: { users: enrichedUsers },
       });
     } catch (error) {
       next(error);
