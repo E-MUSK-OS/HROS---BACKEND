@@ -5,4 +5,4 @@ coverage
 .DS_Store
 .env
 HROS---BACKEND/
-
+.env.example
