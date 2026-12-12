@@ -2,7 +2,13 @@ import { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'crypto';
 import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
-import { AccountStatus, LeaveStatus, Role } from '@prisma/client';
+import { NotificationService } from '../services/notification.service';
+import { AccountStatus, LeaveStatus, NotificationType, Role } from '@prisma/client';
+
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
 
 let salaryTableInitialized = false;
 
@@ -461,9 +467,27 @@ export class SalaryController {
       const cleanStatus = status === 'PAID' ? 'PAID' : 'PENDING';
       const paidAt = cleanStatus === 'PAID' ? new Date() : null;
       const cleanRemarks = remarks ? String(remarks).trim() : null;
-      const sheetUploaded =
-        (workedHours !== undefined && workedHours !== null) || Number(overtimeHours) > 0;
+      const sheetUploaded = false;
       const newId = randomUUID();
+
+      const existingRows = await prisma.$queryRawUnsafe<Array<{ status: string; sheetUploaded: boolean }>>(
+        `SELECT "status", "sheetUploaded" FROM "SalaryRecord" WHERE "userId" = $1 AND "month" = $2 AND "year" = $3 LIMIT 1`,
+        targetUserId,
+        month,
+        year
+      );
+      const previousStatus = existingRows[0]?.status;
+      const hasUploadedSheet = Boolean(existingRows[0]?.sheetUploaded);
+
+      if (cleanStatus === 'PAID' && !hasUploadedSheet) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Please upload the punching sheet for this employee and month before marking salary as PAID.',
+          },
+        });
+        return;
+      }
 
       const rows = await prisma.$queryRawUnsafe<any[]>(
         `
@@ -545,6 +569,30 @@ export class SalaryController {
         },
         req,
       });
+
+      if (cleanStatus === 'PAID' && previousStatus !== 'PAID') {
+        const monthLabel = MONTH_NAMES[(Number(month) || 1) - 1] || `Month ${month}`;
+        const formattedNet = Number(calc.netSalary || 0).toLocaleString('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+        await NotificationService.create({
+          userId: targetUserId,
+          actorId: authUser.userId,
+          title: `Salary Paid — ${monthLabel} ${year}`,
+          message: `Your salary for ${monthLabel} ${year} (₹${formattedNet}) has been marked as paid.`,
+          type: NotificationType.SYSTEM_ALERT,
+          link: '/salary',
+          priority: 'HIGH',
+          metadata: {
+            salaryId: rows[0]?.id || newId,
+            month,
+            year,
+            netSalary: calc.netSalary,
+            status: 'PAID',
+          },
+        });
+      }
 
       res.json({
         success: true,
