@@ -81,6 +81,10 @@ const isAllowedOrigin = (origin) => {
     if (exports.config.frontendUrl && normalizedOrigin === exports.config.frontendUrl.replace(/\/$/, '')) {
         return true;
     }
+    // Allow Vercel preview & production deployments for this project
+    if (/^https:\/\/hros-frontend(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(normalizedOrigin)) {
+        return true;
+    }
     return false;
 };
 exports.isAllowedOrigin = isAllowedOrigin;
