@@ -6,6 +6,7 @@ const audit_service_1 = require("../services/audit.service");
 const socket_service_1 = require("../services/socket.service");
 const notification_service_1 = require("../services/notification.service");
 const client_1 = require("@prisma/client");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 const TASK_FULL_INCLUDE = {
     project: {
         include: {
@@ -70,10 +71,11 @@ class TaskController {
             // Multi-tenant Company Isolation
             if (!user.isSuperAdmin) {
                 if (user.role === client_1.Role.ADMIN) {
-                    // Company Admin: only tasks belonging to this admin's workspace
+                    // Company Admin: sees all tasks in their company (review/approve remains restricted to task.creatorId)
                     conditions.push({
                         OR: [
                             { creatorId: user.userId },
+                            { assigneeId: user.userId },
                             { assignee: { adminId: user.userId } },
                             { project: { creatorId: user.userId } },
                             { project: { ownerId: user.userId } },
@@ -83,10 +85,20 @@ class TaskController {
                         conditions.push({ assigneeId });
                     }
                 }
-                else {
-                    // Regular user: tasks assigned to them OR in projects they belong to
+                else if (user.isSupervisor) {
+                    // Department Supervisor: tasks they created/provided OR tasks assigned to them
                     conditions.push({
                         OR: [
+                            { creatorId: user.userId },
+                            { assigneeId: user.userId },
+                        ],
+                    });
+                }
+                else {
+                    // Regular user: tasks they created/assigned OR tasks assigned to them OR in projects they belong to
+                    conditions.push({
+                        OR: [
+                            { creatorId: user.userId },
                             { assigneeId: user.userId },
                             {
                                 project: {
@@ -174,6 +186,7 @@ class TaskController {
             if (!user.isSuperAdmin) {
                 if (user.role === client_1.Role.ADMIN) {
                     const belongsToCompany = task.creatorId === user.userId ||
+                        task.assigneeId === user.userId ||
                         task.assignee?.adminId === user.userId ||
                         task.project?.creatorId === user.userId ||
                         task.project?.ownerId === user.userId;
@@ -185,10 +198,13 @@ class TaskController {
                         return;
                     }
                 }
+                else if (user.isSupervisor) {
+                }
                 else {
+                    const isCreator = task.creatorId === user.userId;
                     const isAssignee = task.assigneeId === user.userId;
                     const isProjectMember = task.project?.members.some((m) => m.userId === user.userId);
-                    if (!isAssignee && !isProjectMember) {
+                    if (!isCreator && !isAssignee && !isProjectMember) {
                         res.status(403).json({
                             success: false,
                             error: { message: 'Access denied. You do not have permission to view this task.' },
@@ -211,25 +227,48 @@ class TaskController {
         try {
             const { title, description, projectId, assigneeId, priority, dueDate, startDate, checklists } = req.body;
             const operator = req.user;
-            // Company isolation: verify assignee belongs to company and is not an administrator
+            const isOperatorAdmin = operator.role === client_1.Role.ADMIN;
+            const workspaceAdminId = isOperatorAdmin ? operator.userId : (operator.adminId || operator.userId);
+            // Verify assignee belongs to company and follows assignment rules:
+            // - Admin can assign to any workspace member
+            // - Non-admin (Supervisor or regular User) can assign to their own department users, Admins, or Supervisors
             if (assigneeId && !operator.isSuperAdmin) {
                 const targetAssignee = await prisma_1.prisma.user.findFirst({
                     where: {
                         id: assigneeId,
-                        role: { not: client_1.Role.ADMIN },
                         isSuperAdmin: false,
-                        adminId: operator.userId,
+                        OR: [
+                            { adminId: workspaceAdminId },
+                            { id: workspaceAdminId },
+                        ],
                     },
+                    select: { id: true, role: true, department: true },
                 });
                 if (!targetAssignee) {
                     res.status(400).json({
                         success: false,
-                        error: { message: 'Tasks can only be assigned to workspace team members, not administrators.' },
+                        error: { message: 'Tasks can only be assigned to members of your company.' },
                     });
                     return;
                 }
+                if (!isOperatorAdmin) {
+                    const supMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)([targetAssignee.id]);
+                    const isTargetSupervisor = supMap.get(targetAssignee.id) ?? false;
+                    const isTargetAdmin = targetAssignee.role === client_1.Role.ADMIN;
+                    const sameDept = Boolean(operator.department?.trim()) &&
+                        (targetAssignee.department || '').trim().toLowerCase() === operator.department.trim().toLowerCase();
+                    if (!isTargetAdmin && !isTargetSupervisor && !sameDept) {
+                        res.status(403).json({
+                            success: false,
+                            error: {
+                                message: 'You can only assign tasks to users in your own department, a Supervisor, or an Admin.',
+                            },
+                        });
+                        return;
+                    }
+                }
             }
-            // Company isolation: verify project belongs to company
+            // Company & Membership isolation: verify project belongs to company/operator
             if (projectId && !operator.isSuperAdmin) {
                 const project = await prisma_1.prisma.project.findFirst({
                     where: {
@@ -237,13 +276,15 @@ class TaskController {
                         OR: [
                             { creatorId: operator.userId },
                             { ownerId: operator.userId },
+                            { members: { some: { userId: operator.userId } } },
+                            ...(isOperatorAdmin ? [{ creator: { adminId: operator.userId } }] : []),
                         ],
                     },
                 });
                 if (!project) {
                     res.status(400).json({
                         success: false,
-                        error: { message: 'Project must belong to your company.' },
+                        error: { message: 'Project must be one you belong to or created.' },
                     });
                     return;
                 }
@@ -338,42 +379,42 @@ class TaskController {
                 res.status(404).json({ success: false, error: { message: 'Task not found' } });
                 return;
             }
-            const isAdmin = user.role === client_1.Role.ADMIN;
-            const isAssignee = task.assigneeId === user.userId;
-            if (!isAdmin && !isAssignee) {
-                res.status(403).json({
+            if (task.status === client_1.TaskStatus.COMPLETED) {
+                res.status(400).json({
                     success: false,
-                    error: { message: 'Permission denied. Only Admin or task assignee can update this task.' },
+                    error: { message: 'Completed tasks are locked and cannot be edited.' },
                 });
                 return;
             }
-            // Company isolation: Company Admin can only update tasks within their authorized company
-            if (!user.isSuperAdmin && isAdmin) {
-                const belongsToCompany = task.creatorId === user.userId ||
-                    task.assignee?.adminId === user.userId ||
-                    task.project?.creatorId === user.userId ||
-                    task.project?.ownerId === user.userId;
-                if (!belongsToCompany) {
-                    res.status(403).json({
-                        success: false,
-                        error: { message: 'Access denied. You can only update tasks belonging to your company.' },
-                    });
-                    return;
-                }
+            const isProvider = task.creatorId === user.userId;
+            const isAdmin = isProvider;
+            const isAssignee = task.assigneeId === user.userId;
+            const workspaceAdminId = user.role === client_1.Role.ADMIN ? user.userId : (user.adminId || user.userId);
+            if (!isProvider && !isAssignee) {
+                res.status(403).json({
+                    success: false,
+                    error: { message: 'Permission denied. Only the task assignor or task assignee can update this task.' },
+                });
+                return;
+            }
+            // Only the task assignor (creatorId) can edit task fields, reassign, or approve/complete
+            if (!user.isSuperAdmin && isProvider) {
                 if (assigneeId && assigneeId !== task.assigneeId) {
                     const validAssignee = await prisma_1.prisma.user.findFirst({
                         where: {
                             id: assigneeId,
                             OR: [
-                                { adminId: user.userId },
-                                { id: user.userId },
+                                { adminId: workspaceAdminId },
+                                { id: workspaceAdminId },
                             ],
                         },
                     });
                     if (!validAssignee) {
                         res.status(400).json({
                             success: false,
-                            error: { message: 'Assigned employee must belong to your company.' },
+                            error: {
+                                message: 'Assigned employee must belong to your company.',
+                            },
                         });
                         return;
                     }
@@ -399,7 +440,25 @@ class TaskController {
                 if (progress !== undefined)
                     updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
                 if (status !== undefined) {
+                    if (status !== client_1.TaskStatus.TODO && task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                        res.status(400).json({
+                            success: false,
+                            error: {
+                                message: 'Task must be started before changing its status.',
+                            },
+                        });
+                        return;
+                    }
                     if (status === client_1.TaskStatus.COMPLETED) {
+                        if (task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                            res.status(400).json({
+                                success: false,
+                                error: {
+                                    message: 'Task must be started and worked on before it can be marked as Completed.',
+                                },
+                            });
+                            return;
+                        }
                         const uncompletedChecklists = await prisma_1.prisma.taskChecklistItem.count({
                             where: { taskId: id, isCompleted: false },
                         });
@@ -421,17 +480,6 @@ class TaskController {
                             updateData.progress = 0;
                             updateData.startedAt = null;
                         }
-                        else if (task.status === client_1.TaskStatus.COMPLETED && progress === undefined) {
-                            // Reverted from COMPLETED to IN_PROGRESS or IN_REVIEW
-                            const totalItems = await prisma_1.prisma.taskChecklistItem.count({ where: { taskId: id } });
-                            if (totalItems > 0) {
-                                const completedItems = await prisma_1.prisma.taskChecklistItem.count({ where: { taskId: id, isCompleted: true } });
-                                updateData.progress = Math.round((completedItems / totalItems) * 100);
-                            }
-                            else {
-                                updateData.progress = status === client_1.TaskStatus.IN_REVIEW ? 80 : 0;
-                            }
-                        }
                     }
                     updateData.status = status;
                 }
@@ -442,6 +490,13 @@ class TaskController {
                     updateData.progress = Math.min(100, Math.max(0, parseInt(progress, 10)));
                 }
                 if (status !== undefined) {
+                    if (status !== client_1.TaskStatus.TODO && task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                        res.status(400).json({
+                            success: false,
+                            error: { message: 'Task must be started before changing its status.' },
+                        });
+                        return;
+                    }
                     // Users cannot directly mark tasks COMPLETED or CANCELLED (that requires Admin review/approval)
                     if (status === client_1.TaskStatus.COMPLETED || status === client_1.TaskStatus.CANCELLED) {
                         res.status(403).json({
@@ -505,6 +560,20 @@ class TaskController {
                 res.status(404).json({ success: false, error: { message: 'Checklist item not found' } });
                 return;
             }
+            if (item.task.status === client_1.TaskStatus.COMPLETED) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Completed tasks are locked and checklist items cannot be edited.' },
+                });
+                return;
+            }
+            if (item.task.status === client_1.TaskStatus.TODO && !item.task.startedAt) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Task must be started before checklist items can be edited.' },
+                });
+                return;
+            }
             const updated = await prisma_1.prisma.taskChecklistItem.update({
                 where: { id: itemId },
                 data: { isCompleted },
@@ -513,7 +582,7 @@ class TaskController {
             const totalCount = await prisma_1.prisma.taskChecklistItem.count({ where: { taskId: item.taskId } });
             const completedCount = await prisma_1.prisma.taskChecklistItem.count({ where: { taskId: item.taskId, isCompleted: true } });
             const calculatedProgress = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
-            if (item.task.status !== client_1.TaskStatus.COMPLETED && item.task.status !== client_1.TaskStatus.TODO) {
+            if (item.task.status !== client_1.TaskStatus.TODO) {
                 await prisma_1.prisma.task.update({
                     where: { id: item.taskId },
                     data: { progress: calculatedProgress },
@@ -540,12 +609,26 @@ class TaskController {
                 res.status(404).json({ success: false, error: { message: 'Task not found' } });
                 return;
             }
+            if (task.status === client_1.TaskStatus.COMPLETED) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Completed tasks are locked and checklist items cannot be edited.' },
+                });
+                return;
+            }
+            if (task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Task must be started before checklist items can be edited.' },
+                });
+                return;
+            }
             await prisma_1.prisma.taskChecklistItem.updateMany({
                 where: { taskId },
                 data: { isCompleted: Boolean(isCompleted) },
             });
             const calculatedProgress = Boolean(isCompleted) ? 100 : 0;
-            if (task.status !== client_1.TaskStatus.COMPLETED && task.status !== client_1.TaskStatus.TODO) {
+            if (task.status !== client_1.TaskStatus.TODO) {
                 await prisma_1.prisma.task.update({
                     where: { id: taskId },
                     data: { progress: calculatedProgress },
@@ -571,6 +654,25 @@ class TaskController {
             const { content } = req.body;
             if (!content || !content.trim()) {
                 res.status(400).json({ success: false, error: { message: 'Comment content cannot be empty' } });
+                return;
+            }
+            const task = await prisma_1.prisma.task.findUnique({ where: { id } });
+            if (!task) {
+                res.status(404).json({ success: false, error: { message: 'Task not found' } });
+                return;
+            }
+            if (task.status === client_1.TaskStatus.COMPLETED) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Completed tasks are locked and comments cannot be added.' },
+                });
+                return;
+            }
+            if (task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Task must be started before posting comments.' },
+                });
                 return;
             }
             const comment = await prisma_1.prisma.taskComment.create({
@@ -772,6 +874,13 @@ class TaskController {
                 res.status(404).json({ success: false, error: { message: 'Task not found' } });
                 return;
             }
+            if (task.status === 'COMPLETED' || task.status === 'CANCELLED') {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Completed or cancelled tasks cannot be forwarded to others.' },
+                });
+                return;
+            }
             const isAdmin = user.role === client_1.Role.ADMIN;
             const isAssignee = task.assigneeId === user.userId;
             if (!isAdmin && !isAssignee) {
@@ -928,6 +1037,13 @@ class TaskController {
             });
             if (!task) {
                 res.status(404).json({ success: false, error: { message: 'Task not found' } });
+                return;
+            }
+            if (task.status === client_1.TaskStatus.COMPLETED) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Completed tasks are locked and cannot be deleted.' },
+                });
                 return;
             }
             // Only the creator of the task can delete it

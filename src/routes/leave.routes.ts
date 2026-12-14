@@ -21,6 +21,7 @@ const rejectLeaveSchema = z.object({
 
 const cancelRequestSchema = z.object({
   cancelReason: z.string().min(3, 'Please provide a reason for cancelling the leave'),
+  cancelDates: z.array(z.string()).optional(),
 });
 
 router.use(requireAuth);

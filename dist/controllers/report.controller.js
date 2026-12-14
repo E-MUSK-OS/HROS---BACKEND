@@ -5,6 +5,7 @@ const prisma_1 = require("../database/prisma");
 const audit_service_1 = require("../services/audit.service");
 const notification_service_1 = require("../services/notification.service");
 const client_1 = require("@prisma/client");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 class ReportController {
     // List reports (Company Admin sees company reports; User sees reports they submitted)
     static async listReports(req, res, next) {
@@ -13,7 +14,10 @@ class ReportController {
             const status = req.query.status;
             const taskId = req.query.taskId;
             const andConditions = [];
-            // Multi-tenant Company Isolation
+            // Visibility Isolation:
+            // - Company Admin sees all reports in their company
+            // - Department Supervisor sees reports for tasks they provided, their department members' tasks, or their own
+            // - Regular user sees their own submitted reports or reports for tasks they assigned
             if (!user.isSuperAdmin) {
                 if (user.role === client_1.Role.ADMIN) {
                     andConditions.push({
@@ -24,8 +28,27 @@ class ReportController {
                         ],
                     });
                 }
+                else if (user.isSupervisor && user.department && user.adminId) {
+                    andConditions.push({
+                        OR: [
+                            { task: { creatorId: user.userId } },
+                            { submitterId: user.userId },
+                            {
+                                submitter: {
+                                    adminId: user.adminId,
+                                    department: { equals: user.department.trim(), mode: 'insensitive' },
+                                },
+                            },
+                        ],
+                    });
+                }
                 else {
-                    andConditions.push({ submitterId: user.userId });
+                    andConditions.push({
+                        OR: [
+                            { submitterId: user.userId },
+                            { task: { creatorId: user.userId } },
+                        ],
+                    });
                 }
             }
             if (status && status !== 'undefined' && Object.values(client_1.ReportStatus).includes(status)) {
@@ -86,7 +109,7 @@ class ReportController {
                 res.status(404).json({ success: false, error: { message: 'Report not found' } });
                 return;
             }
-            // Multi-tenant Company Authorization Check:
+            // Visibility Authorization Check:
             if (!user.isSuperAdmin) {
                 if (user.role === client_1.Role.ADMIN) {
                     const belongsToCompany = report.submitter?.adminId === user.userId ||
@@ -100,7 +123,20 @@ class ReportController {
                         return;
                     }
                 }
-                else if (report.submitterId !== user.userId) {
+                else if (user.isSupervisor && user.department && user.adminId) {
+                    const isAllowed = report.task?.creatorId === user.userId ||
+                        report.submitterId === user.userId ||
+                        (report.submitter?.adminId === user.adminId &&
+                            (report.submitter?.department || '').trim().toLowerCase() === user.department.trim().toLowerCase());
+                    if (!isAllowed) {
+                        res.status(403).json({
+                            success: false,
+                            error: { message: 'Access denied. You do not have permission to view this report.' },
+                        });
+                        return;
+                    }
+                }
+                else if (report.submitterId !== user.userId && report.task?.creatorId !== user.userId) {
                     res.status(403).json({
                         success: false,
                         error: { message: 'Access denied. You do not have permission to view this report.' },
@@ -129,6 +165,13 @@ class ReportController {
                 res.status(404).json({ success: false, error: { message: 'Task not found' } });
                 return;
             }
+            if (task.status === client_1.TaskStatus.TODO && !task.startedAt) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Task must be started before submitting a progress report.' },
+                });
+                return;
+            }
             // Check authorization: User must be assignee or Admin
             if (user.role !== client_1.Role.ADMIN && task.assigneeId !== user.userId) {
                 res.status(403).json({
@@ -137,19 +180,7 @@ class ReportController {
                 });
                 return;
             }
-            // Check that all checklist items are completed before allowing report submission
-            const uncompletedChecklists = await prisma_1.prisma.taskChecklistItem.count({
-                where: { taskId, isCompleted: false },
-            });
-            if (uncompletedChecklists > 0) {
-                res.status(400).json({
-                    success: false,
-                    error: {
-                        message: `Cannot submit report. All checklist items (${uncompletedChecklists} remaining) must be completed first.`,
-                    },
-                });
-                return;
-            }
+            const isAssignee = task.assigneeId === user.userId;
             const parsedProgress = Math.min(100, Math.max(0, parseInt(progressReported, 10) || 0));
             // Transaction: create report, create evidence, set task to IN_REVIEW
             const [report] = await prisma_1.prisma.$transaction([
@@ -183,34 +214,18 @@ class ReportController {
                     },
                 }),
             ]);
-            // Notify Workspace Company Admin (if submitter is not the admin; NEVER notify Master Admin)
-            const submitterUser = await prisma_1.prisma.user.findUnique({
-                where: { id: user.userId },
-                select: { adminId: true },
-            });
-            let targetAdminId = submitterUser?.adminId;
-            if (!targetAdminId && task.creatorId) {
-                const creator = await prisma_1.prisma.user.findUnique({
-                    where: { id: task.creatorId },
-                    select: { id: true, role: true, isSuperAdmin: true },
+            // Notify respective task provider (Admin if Admin created task, Supervisor if Supervisor created task)
+            let targetProviderId = task.creatorId || null;
+            if (!targetProviderId) {
+                const submitterUser = await prisma_1.prisma.user.findUnique({
+                    where: { id: user.userId },
+                    select: { adminId: true },
                 });
-                if (creator && creator.role === client_1.Role.ADMIN && !creator.isSuperAdmin) {
-                    targetAdminId = creator.id;
-                }
+                targetProviderId = submitterUser?.adminId || null;
             }
-            if (!targetAdminId) {
-                const workspaceAdmin = await prisma_1.prisma.user.findFirst({
-                    where: {
-                        role: client_1.Role.ADMIN,
-                        isSuperAdmin: false,
-                        isDeleted: false,
-                    },
-                });
-                targetAdminId = workspaceAdmin?.id;
-            }
-            if (targetAdminId && targetAdminId !== user.userId) {
+            if (targetProviderId && targetProviderId !== user.userId) {
                 await notification_service_1.NotificationService.create({
-                    userId: targetAdminId,
+                    userId: targetProviderId,
                     actorId: user.userId,
                     title: 'Report Submitted For Review',
                     message: `${user.fullName} submitted report "${report.title}" for task "${task.title}".`,
@@ -255,18 +270,13 @@ class ReportController {
                 res.status(404).json({ success: false, error: { message: 'Report not found' } });
                 return;
             }
-            // Multi-tenant check: Company Admin can only review reports of their company
-            if (!user.isSuperAdmin) {
-                const belongsToCompany = report.submitter?.adminId === user.userId ||
-                    report.task?.creatorId === user.userId ||
-                    report.task?.project?.creatorId === user.userId;
-                if (!belongsToCompany) {
-                    res.status(403).json({
-                        success: false,
-                        error: { message: 'Access denied. You can only review reports for tasks within your company.' },
-                    });
-                    return;
-                }
+            // Task Provider check: only the task creator (Admin or Supervisor) can review reports for their task
+            if (!user.isSuperAdmin && report.task?.creatorId !== user.userId) {
+                res.status(403).json({
+                    success: false,
+                    error: { message: 'Access denied. Only the task provider can review reports for this task.' },
+                });
+                return;
             }
             if (report.submitterId === user.userId) {
                 res.status(403).json({
@@ -282,39 +292,15 @@ class ReportController {
                 });
                 return;
             }
-            // Determine task status based on review decision
-            let taskUpdate = {};
-            if (status === client_1.ReportStatus.APPROVED) {
-                const uncompletedChecklists = await prisma_1.prisma.taskChecklistItem.count({
-                    where: { taskId: report.taskId, isCompleted: false },
-                });
-                if (uncompletedChecklists > 0) {
-                    res.status(400).json({
-                        success: false,
-                        error: {
-                            message: `Cannot approve report and complete task. All checklist items (${uncompletedChecklists} remaining) must be completed first.`,
-                        },
-                    });
-                    return;
-                }
-                taskUpdate = {
-                    status: client_1.TaskStatus.COMPLETED,
-                    progress: 100,
-                    completedAt: new Date(),
-                };
-            }
-            else if (status === client_1.ReportStatus.CHANGES_REQUESTED) {
+            // Determine task status based on review decision (approving a report does NOT auto-complete the task)
+            let taskUpdate = null;
+            if (status === client_1.ReportStatus.CHANGES_REQUESTED || status === client_1.ReportStatus.REJECTED) {
                 taskUpdate = {
                     status: client_1.TaskStatus.IN_PROGRESS,
                 };
             }
-            else if (status === client_1.ReportStatus.REJECTED) {
-                taskUpdate = {
-                    status: client_1.TaskStatus.IN_PROGRESS,
-                };
-            }
-            // Update report and task transactionally
-            const [updatedReport] = await prisma_1.prisma.$transaction([
+            // Update report (and task status if changes requested or rejected) transactionally
+            const txOps = [
                 prisma_1.prisma.report.update({
                     where: { id },
                     data: {
@@ -327,11 +313,14 @@ class ReportController {
                         reviewer: { select: { id: true, fullName: true } },
                     },
                 }),
-                prisma_1.prisma.task.update({
+            ];
+            if (taskUpdate) {
+                txOps.push(prisma_1.prisma.task.update({
                     where: { id: report.taskId },
                     data: taskUpdate,
-                }),
-            ]);
+                }));
+            }
+            const [updatedReport] = await prisma_1.prisma.$transaction(txOps);
             // Notify report submitter
             const notifType = status === client_1.ReportStatus.APPROVED
                 ? client_1.NotificationType.REPORT_APPROVED
@@ -382,6 +371,17 @@ class ReportController {
                 if (user.role === client_1.Role.ADMIN) {
                     andConditions.push({ adminId: user.userId });
                 }
+                else if (user.isSupervisor && user.department && user.adminId) {
+                    andConditions.push({
+                        OR: [
+                            { id: user.userId },
+                            {
+                                adminId: user.adminId,
+                                department: { equals: user.department.trim(), mode: 'insensitive' },
+                            },
+                        ],
+                    });
+                }
                 else {
                     andConditions.push({ id: user.userId });
                 }
@@ -403,6 +403,7 @@ class ReportController {
                     ],
                 });
             }
+            const isCallerSupervisor = !user.isSuperAdmin && user.role !== client_1.Role.ADMIN && Boolean(user.isSupervisor);
             const rawUsers = await prisma_1.prisma.user.findMany({
                 where: { AND: andConditions },
                 select: {
@@ -417,6 +418,7 @@ class ReportController {
                     avatarUrl: true,
                     createdAt: true,
                     assignedTasks: {
+                        where: isCallerSupervisor ? { creatorId: user.userId } : undefined,
                         select: {
                             id: true,
                             status: true,
@@ -426,6 +428,7 @@ class ReportController {
                     submittedReports: {
                         where: {
                             status: { in: [client_1.ReportStatus.SUBMITTED, client_1.ReportStatus.UNDER_REVIEW] },
+                            ...(isCallerSupervisor ? { task: { creatorId: user.userId } } : {}),
                         },
                         select: { id: true },
                     },
@@ -437,6 +440,7 @@ class ReportController {
                 },
                 orderBy: { fullName: 'asc' },
             });
+            const userSupMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(rawUsers.map((u) => u.id));
             const now = new Date();
             const users = rawUsers.map((u) => {
                 const tasks = u.assignedTasks || [];
@@ -480,6 +484,7 @@ class ReportController {
                     email: u.email,
                     userCode: u.userCode,
                     role: u.role,
+                    isSupervisor: userSupMap.get(u.id) ?? false,
                     status: u.status,
                     department: u.department,
                     jobTitle: u.jobTitle,
@@ -536,11 +541,20 @@ class ReportController {
                 res.status(404).json({ success: false, error: { message: 'User not found' } });
                 return;
             }
-            // Company authorization check
+            // Company & Supervisor department authorization check
             if (!user.isSuperAdmin) {
                 if (user.role === client_1.Role.ADMIN) {
                     const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId;
                     if (!belongs) {
+                        res.status(403).json({ success: false, error: { message: 'Access denied.' } });
+                        return;
+                    }
+                }
+                else if (user.isSupervisor && user.department && user.adminId) {
+                    const isSameDept = targetUser.id === user.userId ||
+                        (targetUser.adminId === user.adminId &&
+                            (targetUser.department || '').trim().toLowerCase() === user.department.trim().toLowerCase());
+                    if (!isSameDept) {
                         res.status(403).json({ success: false, error: { message: 'Access denied.' } });
                         return;
                     }
@@ -550,9 +564,12 @@ class ReportController {
                     return;
                 }
             }
-            const [tasks, reports] = await Promise.all([
+            const isSupervisorViewingOther = !user.isSuperAdmin && user.role !== client_1.Role.ADMIN && Boolean(user.isSupervisor) && targetUser.id !== user.userId;
+            const [rawTasks, reports] = await Promise.all([
                 prisma_1.prisma.task.findMany({
-                    where: { assigneeId: userId },
+                    where: {
+                        assigneeId: userId,
+                    },
                     select: {
                         id: true,
                         title: true,
@@ -565,6 +582,17 @@ class ReportController {
                         completedAt: true,
                         createdAt: true,
                         updatedAt: true,
+                        creatorId: true,
+                        creator: {
+                            select: { id: true, fullName: true, role: true },
+                        },
+                        forwardHistory: true,
+                        initialAssignee: {
+                            select: { id: true, fullName: true },
+                        },
+                        assignee: {
+                            select: { id: true, fullName: true },
+                        },
                         project: {
                             select: { id: true, name: true },
                         },
@@ -573,10 +601,21 @@ class ReportController {
                     orderBy: { updatedAt: 'desc' },
                 }),
                 prisma_1.prisma.report.findMany({
-                    where: { submitterId: userId },
+                    where: {
+                        submitterId: userId,
+                    },
                     include: {
+                        submitter: {
+                            select: { id: true, fullName: true, userCode: true },
+                        },
                         task: {
-                            select: { id: true, title: true, project: { select: { id: true, name: true } } },
+                            select: {
+                                id: true,
+                                title: true,
+                                creatorId: true,
+                                creator: { select: { id: true, fullName: true, role: true } },
+                                project: { select: { id: true, name: true } },
+                            },
                         },
                         reviewer: {
                             select: { id: true, fullName: true },
@@ -586,6 +625,45 @@ class ReportController {
                     orderBy: { createdAt: 'desc' },
                 }),
             ]);
+            const creatorIds = Array.from(new Set(rawTasks.map((t) => t.creatorId).filter(Boolean)));
+            const creatorSupMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(creatorIds);
+            const tasks = rawTasks.map((t) => ({
+                ...t,
+                creator: t.creator
+                    ? { ...t.creator, isSupervisor: creatorSupMap.get(t.creator.id) ?? false }
+                    : null,
+            }));
+            // Fetch all reports across every task this user is assigned to or contributed to (visible to both Admin & Supervisor; review button stays restricted to task assignor)
+            const relatedTaskIds = Array.from(new Set([...tasks.map((t) => t.id), ...reports.map((r) => r.taskId).filter(Boolean)]));
+            const allTaskReports = relatedTaskIds.length > 0
+                ? await prisma_1.prisma.report.findMany({
+                    where: {
+                        taskId: { in: relatedTaskIds },
+                    },
+                    include: {
+                        submitter: {
+                            select: { id: true, fullName: true, userCode: true },
+                        },
+                        task: {
+                            select: {
+                                id: true,
+                                title: true,
+                                creatorId: true,
+                                status: true,
+                                forwardHistory: true,
+                                initialAssignee: { select: { id: true, fullName: true } },
+                                assignee: { select: { id: true, fullName: true } },
+                                project: { select: { id: true, name: true } },
+                            },
+                        },
+                        reviewer: {
+                            select: { id: true, fullName: true },
+                        },
+                        evidence: true,
+                    },
+                    orderBy: { createdAt: 'asc' },
+                })
+                : [];
             const now = new Date();
             const startOfDay = new Date(now);
             startOfDay.setHours(0, 0, 0, 0);
@@ -650,15 +728,10 @@ class ReportController {
             const trendMap = new Map(monthlyTrend.map((m) => [m.key, m]));
             for (const t of tasks) {
                 const createdKey = `${new Date(t.createdAt).getFullYear()}-${String(new Date(t.createdAt).getMonth() + 1).padStart(2, '0')}`;
-                const createdBucket = trendMap.get(createdKey);
-                if (createdBucket)
-                    createdBucket.assigned++;
-                if (t.status === client_1.TaskStatus.COMPLETED && t.completedAt) {
-                    const compKey = `${new Date(t.completedAt).getFullYear()}-${String(new Date(t.completedAt).getMonth() + 1).padStart(2, '0')}`;
-                    const compBucket = trendMap.get(compKey);
-                    if (compBucket)
-                        compBucket.completed++;
-                }
+                const bucket = trendMap.get(createdKey);
+                if (!bucket)
+                    continue;
+                bucket.assigned++;
                 const isActiveOverdue = t.status !== client_1.TaskStatus.COMPLETED &&
                     t.status !== client_1.TaskStatus.CANCELLED &&
                     t.dueDate &&
@@ -672,11 +745,11 @@ class ReportController {
                     const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
                     return doneDay > dueDay;
                 })();
-                if ((isActiveOverdue || isCompletedOverdue) && t.dueDate) {
-                    const dueKey = `${new Date(t.dueDate).getFullYear()}-${String(new Date(t.dueDate).getMonth() + 1).padStart(2, '0')}`;
-                    const dueBucket = trendMap.get(dueKey);
-                    if (dueBucket)
-                        dueBucket.overdue++;
+                if (isActiveOverdue || isCompletedOverdue) {
+                    bucket.overdue++;
+                }
+                else if (t.status === client_1.TaskStatus.COMPLETED) {
+                    bucket.completed++;
                 }
             }
             res.json({
@@ -703,6 +776,7 @@ class ReportController {
                     monthlyTrend,
                     tasks,
                     reports,
+                    allTaskReports,
                 },
             });
         }

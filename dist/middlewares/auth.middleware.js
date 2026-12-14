@@ -4,6 +4,7 @@ exports.invalidateUserAuthCache = invalidateUserAuthCache;
 exports.requireAuth = requireAuth;
 const auth_service_1 = require("../services/auth.service");
 const prisma_1 = require("../database/prisma");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 const userSessionCache = new Map();
 const CACHE_TTL_MS = 30 * 1000; // 30 seconds
 function invalidateUserAuthCache(userId) {
@@ -54,6 +55,7 @@ async function requireAuth(req, res, next) {
                     role: true,
                     status: true,
                     isSuperAdmin: true,
+                    department: true,
                     isApproved: true,
                     isDeleted: true,
                     lockoutUntil: true,
@@ -72,6 +74,7 @@ async function requireAuth(req, res, next) {
                 });
                 return;
             }
+            const supervisorMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)([dbUser.id]);
             user = {
                 id: dbUser.id,
                 email: dbUser.email,
@@ -79,6 +82,8 @@ async function requireAuth(req, res, next) {
                 role: dbUser.role,
                 status: dbUser.status,
                 isSuperAdmin: !!dbUser.isSuperAdmin,
+                isSupervisor: supervisorMap.get(dbUser.id) ?? false,
+                department: dbUser.department,
                 adminId: dbUser.adminId,
             };
             userSessionCache.set(payload.userId, {
@@ -92,6 +97,8 @@ async function requireAuth(req, res, next) {
             fullName: user.fullName,
             role: user.role,
             isSuperAdmin: !!user.isSuperAdmin,
+            isSupervisor: !!user.isSupervisor,
+            department: user.department,
             adminId: user.adminId,
         };
         next();

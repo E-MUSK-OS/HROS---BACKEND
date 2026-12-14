@@ -1579,29 +1579,32 @@ class MasterAdminController {
                     author: { select: { id: true, fullName: true, avatarUrl: true } },
                 },
             });
-            socket_service_1.SocketService.broadcastToAll('new_announcement', announcement);
-            // Dispatch in-app & push notifications to all platform users
-            prisma_1.prisma.user.findMany({
+            // Master Admin announcements are delivered exclusively to active Company Admins (not regular users)
+            const activeAdmins = await prisma_1.prisma.user.findMany({
                 where: {
+                    role: client_1.Role.ADMIN,
+                    isSuperAdmin: false,
                     status: 'ACTIVE',
                     isApproved: true,
                 },
                 select: { id: true },
-            }).then((allActiveUsers) => {
-                const recipientIds = allActiveUsers.map((u) => u.id);
-                if (recipientIds.length > 0) {
-                    notification_service_1.NotificationService.notifyMany(recipientIds, {
-                        title: `📢 Announcement: ${announcement.title}`,
-                        message: announcement.content.slice(0, 150) + (announcement.content.length > 150 ? '...' : ''),
-                        type: client_1.NotificationType.ANNOUNCEMENT,
-                        link: '/announcements',
-                        priority: announcement.priority === 'URGENT' ? 'URGENT' : 'NORMAL',
-                        metadata: { announcementId: announcement.id },
-                    }).catch((err) => {
-                        console.warn('[Broadcast Announcement Notification Error]:', err.message);
-                    });
-                }
-            }).catch(() => { });
+            });
+            const recipientIds = activeAdmins.map((u) => u.id);
+            for (const adminId of recipientIds) {
+                socket_service_1.SocketService.notifyUser(adminId, 'new_announcement', announcement);
+            }
+            if (recipientIds.length > 0) {
+                notification_service_1.NotificationService.notifyMany(recipientIds, {
+                    title: `📢 Announcement: ${announcement.title}`,
+                    message: announcement.content.slice(0, 150) + (announcement.content.length > 150 ? '...' : ''),
+                    type: client_1.NotificationType.ANNOUNCEMENT,
+                    link: '/announcements',
+                    priority: announcement.priority === 'URGENT' ? 'URGENT' : 'NORMAL',
+                    metadata: { announcementId: announcement.id },
+                }).catch((err) => {
+                    console.warn('[Broadcast Announcement Notification Error]:', err.message);
+                });
+            }
             await audit_service_1.AuditService.log({
                 actorId: req.user.userId,
                 action: 'PLATFORM_ANNOUNCEMENT_BROADCAST',

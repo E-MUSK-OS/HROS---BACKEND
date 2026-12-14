@@ -22,16 +22,34 @@ class EmailService {
                     user: config_1.config.smtp.user,
                     pass: config_1.config.smtp.password,
                 },
-                pool: true,
-                maxConnections: 3,
-                maxMessages: 100,
-                connectionTimeout: 10000,
-                greetingTimeout: 5000,
-                socketTimeout: 15000,
+                family: 4,
+                connectionTimeout: 15000,
+                greetingTimeout: 10000,
+                socketTimeout: 20000,
             });
             return this.transporter;
         }
         return null;
+    }
+    static createFallbackStartTlsTransporter() {
+        if (config_1.config.emailProvider !== 'smtp' || !config_1.config.smtp.user)
+            return null;
+        const fallbackPort = config_1.config.smtp.port === 587 ? 465 : 587;
+        const fallbackSecure = fallbackPort === 465;
+        return nodemailer_1.default.createTransport({
+            host: config_1.config.smtp.host,
+            port: fallbackPort,
+            secure: fallbackSecure,
+            requireTLS: !fallbackSecure,
+            auth: {
+                user: config_1.config.smtp.user,
+                pass: config_1.config.smtp.password,
+            },
+            family: 4,
+            connectionTimeout: 15000,
+            greetingTimeout: 10000,
+            socketTimeout: 20000,
+        });
     }
     static async verifyConnection() {
         if (config_1.config.emailProvider !== 'smtp') {
@@ -145,16 +163,54 @@ class EmailService {
             return { accepted: true, messageId: info.messageId };
         }
         catch (err) {
-            const errorMessage = err?.message || 'SMTP delivery failed';
-            console.error('[EmailService Error]:', errorMessage);
+            this.transporter = null;
+            const firstError = err?.message || 'SMTP delivery failed';
+            console.warn('[EmailService Primary SMTP Failed, retrying fallback port]:', firstError);
+            // Retry once via alternate SMTP port (587 STARTTLS <-> 465 SSL)
+            const fallbackTransporter = this.createFallbackStartTlsTransporter();
+            if (fallbackTransporter) {
+                try {
+                    const retryInfo = await fallbackTransporter.sendMail({
+                        from: config_1.config.emailFrom,
+                        to,
+                        subject,
+                        text,
+                        html,
+                    });
+                    await prisma_1.prisma.emailDelivery.update({
+                        where: { id: delivery.id },
+                        data: {
+                            status: client_1.EmailStatus.ACCEPTED,
+                            providerMessageId: retryInfo.messageId,
+                            attempts: 2,
+                        },
+                    });
+                    console.log(`[Live Email Dispatched via Fallback SMTP]: Sent to ${to} (MessageId: ${retryInfo.messageId})`);
+                    return { accepted: true, messageId: retryInfo.messageId };
+                }
+                catch (retryErr) {
+                    const retryMsg = retryErr?.message || firstError;
+                    console.error('[EmailService Fallback Error]:', retryMsg);
+                    await prisma_1.prisma.emailDelivery.update({
+                        where: { id: delivery.id },
+                        data: {
+                            status: client_1.EmailStatus.FAILED,
+                            errorMessage: retryMsg,
+                            attempts: 2,
+                        },
+                    });
+                    return { accepted: false, error: retryMsg };
+                }
+            }
+            console.error('[EmailService Error]:', firstError);
             await prisma_1.prisma.emailDelivery.update({
                 where: { id: delivery.id },
                 data: {
                     status: client_1.EmailStatus.FAILED,
-                    errorMessage,
+                    errorMessage: firstError,
                 },
             });
-            return { accepted: false, error: errorMessage };
+            return { accepted: false, error: firstError };
         }
     }
     // --- Templates ---
@@ -200,7 +256,6 @@ class EmailService {
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -285,7 +340,6 @@ Sent by HROS | Team Workspace & Task Management
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -354,7 +408,6 @@ Sent by HROS
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -494,7 +547,6 @@ Sent by HROS Security & Workspace Governance
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>
@@ -601,7 +653,6 @@ Note: The user cannot log in until you grant permission.
         </td>
         <td style="padding-left: 12px; vertical-align: middle;">
           <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 22px; font-weight: 900; color: #021024; letter-spacing: -0.5px; line-height: 44px; vertical-align: middle;">HROS</span>
-          <span style="display: inline-block; width: 6px; height: 6px; background-color: #10B981; border-radius: 50%; margin-left: 3px; vertical-align: middle;"></span>
         </td>
       </tr>
     </table>

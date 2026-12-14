@@ -10,12 +10,19 @@ const notification_service_1 = require("../services/notification.service");
 const config_1 = require("../config");
 const userCode_service_1 = require("../services/userCode.service");
 const ensureAttendanceSchema_1 = require("../database/ensureAttendanceSchema");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 const client_1 = require("@prisma/client");
 class InvitationController {
-    // Admin: Get next sequential User Code preview (e.g. KAPIL-02)
+    // Helper: resolve the Company Admin ID for either an Admin or a Department Supervisor
+    static resolveWorkspaceAdminId(user) {
+        if (!user)
+            return '';
+        return user.role === client_1.Role.ADMIN ? user.userId : (user.adminId || user.userId);
+    }
+    // Admin / Supervisor: Get next sequential User Code preview (e.g. KAPIL-02)
     static async getNextCode(req, res, next) {
         try {
-            const adminId = req.user?.userId || '';
+            const adminId = InvitationController.resolveWorkspaceAdminId(req.user);
             const prefix = await userCode_service_1.UserCodeService.resolveAdminPrefix(adminId);
             const userCode = await userCode_service_1.UserCodeService.getNextUserCodeForAdmin(adminId);
             res.json({
@@ -27,11 +34,16 @@ class InvitationController {
             next(error);
         }
     }
-    // Admin: Send employee invitation
+    // Admin / Supervisor: Send employee invitation
     static async createInvitation(req, res, next) {
         try {
             await (0, ensureAttendanceSchema_1.ensureAttendanceSchema)();
-            const { email, department, jobTitle, userCode: customUserCode, deviceEmployeeId: rawDeviceEmployeeId } = req.body;
+            const operator = req.user;
+            const isCallerSupervisor = operator.role !== client_1.Role.ADMIN && Boolean(operator.isSupervisor);
+            const workspaceAdminId = InvitationController.resolveWorkspaceAdminId(operator);
+            const { email, department, jobTitle, userCode: customUserCode, deviceEmployeeId: rawDeviceEmployeeId, isSupervisor: reqIsSupervisor } = req.body;
+            const effectiveDepartment = isCallerSupervisor ? (operator.department?.trim() || '') : (department?.trim() || '');
+            const effectiveIsSupervisor = isCallerSupervisor ? false : Boolean(reqIsSupervisor);
             const normalizedEmail = email.toLowerCase().trim();
             const normalizedDeviceEmployeeId = (0, ensureAttendanceSchema_1.normalizeDeviceEmployeeId)(rawDeviceEmployeeId);
             if (normalizedDeviceEmployeeId && normalizedDeviceEmployeeId.length > 50) {
@@ -42,10 +54,10 @@ class InvitationController {
                 return;
             }
             // Validate required fields
-            if (!department || !department.trim()) {
+            if (!effectiveDepartment) {
                 res.status(400).json({
                     success: false,
-                    error: { message: 'Department is required when sending an invitation.' },
+                    error: { message: isCallerSupervisor ? 'Your account is not assigned to a department.' : 'Department is required when sending an invitation.' },
                 });
                 return;
             }
@@ -114,8 +126,7 @@ class InvitationController {
                 }
             }
             else {
-                const adminId = req.user?.userId || '';
-                finalUserCode = await userCode_service_1.UserCodeService.getNextUserCodeForAdmin(adminId);
+                finalUserCode = await userCode_service_1.UserCodeService.getNextUserCodeForAdmin(workspaceAdminId);
             }
             // Validate company-scoped uniqueness of punching machine Employee ID
             if (normalizedDeviceEmployeeId) {
@@ -123,7 +134,7 @@ class InvitationController {
            WHERE COALESCE("adminId", "id") = $1
              AND "deviceEmployeeId" = $2
              AND "isDeleted" = false
-           LIMIT 1`, adminId, normalizedDeviceEmployeeId);
+           LIMIT 1`, workspaceAdminId, normalizedDeviceEmployeeId);
                 if (existingUserWithDeviceId.length > 0) {
                     res.status(400).json({
                         success: false,
@@ -138,7 +149,7 @@ class InvitationController {
              AND "deviceEmployeeId" = $2
              AND "status" = 'PENDING'
              AND "expiresAt" > NOW()
-           LIMIT 1`, adminId, normalizedDeviceEmployeeId);
+           LIMIT 1`, workspaceAdminId, normalizedDeviceEmployeeId);
                 if (existingInviteWithDeviceId.length > 0) {
                     res.status(400).json({
                         success: false,
@@ -154,7 +165,7 @@ class InvitationController {
                     email: normalizedEmail,
                     tokenHash,
                     role: client_1.Role.USER, // Mandatory: invitations always create USER accounts
-                    department: department?.trim() || null,
+                    department: effectiveDepartment || null,
                     jobTitle: jobTitle?.trim() || null,
                     userCode: finalUserCode,
                     status: client_1.InvitationStatus.PENDING,
@@ -162,6 +173,7 @@ class InvitationController {
                     invitedById: req.user.userId,
                 },
             });
+            await (0, ensureSupervisorSchema_1.setInvitationSupervisor)(invitation.id, effectiveIsSupervisor);
             if (normalizedDeviceEmployeeId) {
                 await prisma_1.prisma.$executeRawUnsafe(`UPDATE "Invitation" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`, normalizedDeviceEmployeeId, invitation.id);
             }
@@ -198,6 +210,7 @@ class InvitationController {
                         deviceEmployeeId: normalizedDeviceEmployeeId,
                         department: invitation.department,
                         jobTitle: invitation.jobTitle,
+                        isSupervisor: effectiveIsSupervisor,
                         status: invitation.status,
                         expiresAt: invitation.expiresAt,
                         createdAt: invitation.createdAt,
@@ -228,7 +241,17 @@ class InvitationController {
             const andConditions = [];
             // Multi-tenant Company Isolation
             if (!user.isSuperAdmin) {
-                andConditions.push({ invitedById: user.userId });
+                if (user.role === client_1.Role.ADMIN) {
+                    andConditions.push({
+                        OR: [
+                            { invitedById: user.userId },
+                            { invitedBy: { adminId: user.userId } },
+                        ],
+                    });
+                }
+                else {
+                    andConditions.push({ invitedById: user.userId });
+                }
             }
             if (status && status !== 'undefined' && Object.values(client_1.InvitationStatus).includes(status)) {
                 andConditions.push({ status: status });
@@ -272,9 +295,11 @@ class InvitationController {
                 ? await prisma_1.prisma.$queryRawUnsafe(`SELECT "id", "deviceEmployeeId" FROM "Invitation" WHERE "id" = ANY($1::text[])`, invIds)
                 : [];
             const deviceMap = new Map(deviceRows.map((r) => [r.id, r.deviceEmployeeId]));
+            const invSupMap = await (0, ensureSupervisorSchema_1.getInvitationSupervisorMap)(invIds);
             const enrichedInvitations = invitations.map((inv) => ({
                 ...inv,
                 deviceEmployeeId: deviceMap.get(inv.id) ?? null,
+                isSupervisor: invSupMap.get(inv.id) ?? false,
             }));
             res.json({
                 success: true,
@@ -300,6 +325,7 @@ class InvitationController {
             const operator = req.user;
             const invitation = await prisma_1.prisma.invitation.findUnique({
                 where: { id },
+                include: { invitedBy: { select: { adminId: true } } },
             });
             if (!invitation) {
                 res.status(404).json({
@@ -309,7 +335,8 @@ class InvitationController {
                 return;
             }
             // Multi-tenant verification
-            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+            const isCompanyAdminOfInviter = operator.role === client_1.Role.ADMIN && invitation.invitedBy?.adminId === operator.userId;
+            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId && !isCompanyAdminOfInviter) {
                 res.status(403).json({
                     success: false,
                     error: { message: 'Access denied. You can only resend invitations sent by your company.' },
@@ -381,6 +408,7 @@ class InvitationController {
             const operator = req.user;
             const invitation = await prisma_1.prisma.invitation.findUnique({
                 where: { id },
+                include: { invitedBy: { select: { adminId: true } } },
             });
             if (!invitation) {
                 res.status(404).json({
@@ -390,7 +418,8 @@ class InvitationController {
                 return;
             }
             // Multi-tenant verification
-            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+            const isCompanyAdminOfInviter = operator.role === client_1.Role.ADMIN && invitation.invitedBy?.adminId === operator.userId;
+            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId && !isCompanyAdminOfInviter) {
                 res.status(403).json({
                     success: false,
                     error: { message: 'Access denied. You can only cancel invitations sent by your company.' },
@@ -432,6 +461,7 @@ class InvitationController {
             const operator = req.user;
             const invitation = await prisma_1.prisma.invitation.findUnique({
                 where: { id },
+                include: { invitedBy: { select: { adminId: true } } },
             });
             if (!invitation) {
                 res.status(404).json({
@@ -441,7 +471,8 @@ class InvitationController {
                 return;
             }
             // Multi-tenant verification
-            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId) {
+            const isCompanyAdminOfInviter = operator.role === client_1.Role.ADMIN && invitation.invitedBy?.adminId === operator.userId;
+            if (!operator.isSuperAdmin && invitation.invitedById !== operator.userId && !isCompanyAdminOfInviter) {
                 res.status(403).json({
                     success: false,
                     error: { message: 'Access denied. You can only delete invitations sent by your company.' },
@@ -635,7 +666,14 @@ class InvitationController {
             const userCodeToAssign = invitation.userCode || (await userCode_service_1.UserCodeService.getNextUserCode());
             const invDeviceRows = await prisma_1.prisma.$queryRawUnsafe(`SELECT "deviceEmployeeId" FROM "Invitation" WHERE "id" = $1 LIMIT 1`, invitation.id);
             const deviceEmployeeIdToAssign = (0, ensureAttendanceSchema_1.normalizeDeviceEmployeeId)(invDeviceRows[0]?.deviceEmployeeId);
+            const inviter = await prisma_1.prisma.user.findUnique({
+                where: { id: invitation.invitedById },
+                select: { id: true, role: true, adminId: true },
+            });
+            const workspaceAdminId = inviter?.role === client_1.Role.ADMIN ? inviter.id : (inviter?.adminId || invitation.invitedById);
             // Transactional: Create User with USER role, mark invitation ACCEPTED
+            const invSupervisorMap = await (0, ensureSupervisorSchema_1.getInvitationSupervisorMap)([invitation.id]);
+            const invitedAsSupervisor = invSupervisorMap.get(invitation.id) ?? false;
             const [newUser] = await prisma_1.prisma.$transaction([
                 prisma_1.prisma.user.create({
                     data: {
@@ -651,7 +689,7 @@ class InvitationController {
                         timezone: timezone || 'UTC',
                         dateOfBirth: parsedDob,
                         showBirthdayToTeam: true,
-                        adminId: invitation.invitedById,
+                        adminId: workspaceAdminId,
                     },
                 }),
                 prisma_1.prisma.invitation.update({
@@ -666,11 +704,17 @@ class InvitationController {
             if (deviceEmployeeIdToAssign) {
                 await prisma_1.prisma.$executeRawUnsafe(`UPDATE "User" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`, deviceEmployeeIdToAssign, newUser.id);
             }
+            if (invitedAsSupervisor) {
+                await (0, ensureSupervisorSchema_1.setUserSupervisor)(newUser.id, true);
+            }
             const authToken = auth_service_1.AuthService.generateToken({
                 userId: newUser.id,
                 email: newUser.email,
                 role: newUser.role,
                 fullName: newUser.fullName,
+                isSupervisor: invitedAsSupervisor,
+                department: newUser.department,
+                adminId: newUser.adminId,
             });
             res.cookie('token', authToken, {
                 httpOnly: true,
@@ -687,8 +731,8 @@ class InvitationController {
                 req,
             });
             // Real-time WebSocket emission to company workspace & Master Admin
-            socket_service_1.SocketService.notifyCompany(invitation.invitedById, 'team:member_joined', newUser);
-            // In-App Notification and Web Push to inviting company admin
+            socket_service_1.SocketService.notifyCompany(workspaceAdminId, 'team:member_joined', newUser);
+            // In-App Notification and Web Push to inviting user (and company admin if invited by supervisor)
             notification_service_1.NotificationService.create({
                 userId: invitation.invitedById,
                 actorId: newUser.id,
@@ -708,6 +752,7 @@ class InvitationController {
                         fullName: newUser.fullName,
                         userCode: newUser.userCode,
                         role: newUser.role,
+                        isSupervisor: invitedAsSupervisor,
                         department: newUser.department,
                         jobTitle: newUser.jobTitle,
                     },

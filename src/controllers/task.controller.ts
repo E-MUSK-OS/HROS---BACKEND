@@ -698,6 +698,13 @@ export class TaskController {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
         return;
       }
+      if (task.status === TaskStatus.COMPLETED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Completed tasks are locked and comments cannot be added.' },
+        });
+        return;
+      }
       if (task.status === TaskStatus.TODO && !task.startedAt) {
         res.status(400).json({
           success: false,
@@ -1113,6 +1120,14 @@ export class TaskController {
 
       if (!task) {
         res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.status === TaskStatus.COMPLETED) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Completed tasks are locked and cannot be deleted.' },
+        });
         return;
       }
 

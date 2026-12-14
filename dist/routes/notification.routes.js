@@ -12,8 +12,8 @@ router.get('/badges', notification_controller_1.NotificationController.getBadgeC
 router.get('/', notification_controller_1.NotificationController.listNotifications);
 router.patch('/:id/read', notification_controller_1.NotificationController.markAsRead);
 router.post('/read-all', notification_controller_1.NotificationController.markAllAsRead);
-router.delete('/:id', notification_controller_1.NotificationController.deleteNotification);
 router.delete('/clear-all', notification_controller_1.NotificationController.clearAllRead);
+router.delete('/:id', notification_controller_1.NotificationController.deleteNotification);
 // User notification preferences
 router.get('/preferences', notification_controller_1.NotificationController.getPreferences);
 router.put('/preferences', notification_controller_1.NotificationController.updatePreferences);

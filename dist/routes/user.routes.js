@@ -29,6 +29,7 @@ const updateStatusSchema = zod_1.z.object({
 });
 const updateMemberSchema = zod_1.z.object({
     role: zod_1.z.enum(['ADMIN', 'USER']).optional(),
+    isSupervisor: zod_1.z.boolean().optional(),
     department: zod_1.z.string().optional().nullable(),
     jobTitle: zod_1.z.string().optional().nullable(),
     basicSalary: zod_1.z.number().min(0).optional(),

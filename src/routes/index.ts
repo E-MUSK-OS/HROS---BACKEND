@@ -18,6 +18,7 @@ import leaveRoutes from './leave.routes';
 import departmentRoutes from './department.routes';
 import salaryRoutes from './salary.routes';
 import attendanceImportRoutes from './attendanceImport.routes';
+import holidayRoutes from './holiday.routes';
 
 const router = Router();
 
@@ -40,5 +41,6 @@ router.use('/leaves', leaveRoutes);
 router.use('/departments', departmentRoutes);
 router.use('/salaries', salaryRoutes);
 router.use('/attendance-import', attendanceImportRoutes);
+router.use('/holidays', holidayRoutes);
 
 export default router;

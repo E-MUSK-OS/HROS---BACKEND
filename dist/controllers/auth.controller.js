@@ -4,6 +4,7 @@ exports.AuthController = void 0;
 const prisma_1 = require("../database/prisma");
 const auth_service_1 = require("../services/auth.service");
 const email_service_1 = require("../services/email.service");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 const audit_service_1 = require("../services/audit.service");
 const socket_service_1 = require("../services/socket.service");
 const notification_service_1 = require("../services/notification.service");
@@ -338,6 +339,7 @@ class AuthController {
     // Login
     static async login(req, res, next) {
         try {
+            await (0, ensureSupervisorSchema_1.ensureSupervisorSchema)();
             const { email, password, otp } = req.body;
             const normalizedEmail = email.toLowerCase().trim();
             const MAX_FAILED_ATTEMPTS = 10;
@@ -493,12 +495,16 @@ class AuthController {
                     },
                 });
             }
+            const loginSupervisorMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)([user.id]);
+            const isUserSupervisor = loginSupervisorMap.get(user.id) ?? false;
             const token = auth_service_1.AuthService.generateToken({
                 userId: user.id,
                 email: user.email,
                 role: user.role,
                 fullName: user.fullName,
                 isSuperAdmin,
+                isSupervisor: isUserSupervisor,
+                department: user.department,
                 adminId: user.adminId,
             });
             res.cookie('token', token, {
@@ -525,6 +531,7 @@ class AuthController {
                         userCodePrefix: user.userCodePrefix,
                         role: user.role,
                         isSuperAdmin,
+                        isSupervisor: isUserSupervisor,
                         department: user.department,
                         jobTitle: user.jobTitle,
                         avatarUrl: user.avatarUrl,
@@ -557,6 +564,7 @@ class AuthController {
                 });
                 return;
             }
+            await (0, ensureSupervisorSchema_1.ensureSupervisorSchema)();
             const user = await prisma_1.prisma.user.findUnique({
                 where: { id: req.user.userId },
                 select: {
@@ -595,16 +603,49 @@ class AuthController {
                 cachedSettings = settings;
                 lastSettingsFetch = Date.now();
             }
+            const [passwordChangeCount, lastPasswordChange] = await Promise.all([
+                prisma_1.prisma.auditLog.count({
+                    where: {
+                        actorId: user.id,
+                        action: { in: ['PASSWORD_CHANGED', 'PASSWORD_RESET_COMPLETED'] },
+                    },
+                }),
+                prisma_1.prisma.auditLog.findFirst({
+                    where: {
+                        actorId: user.id,
+                        action: { in: ['PASSWORD_CHANGED', 'PASSWORD_RESET_COMPLETED'] },
+                    },
+                    orderBy: { createdAt: 'desc' },
+                    select: { createdAt: true },
+                }),
+            ]);
+            const meSupervisorMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)([user.id]);
+            const isUserSupervisor = meSupervisorMap.get(user.id) ?? false;
+            let departmentSupervisor = null;
+            if (user.department && (user.adminId || user.role === client_1.Role.ADMIN)) {
+                const companyAdminId = user.role === client_1.Role.ADMIN ? user.id : user.adminId;
+                departmentSupervisor = await (0, ensureSupervisorSchema_1.getDepartmentSupervisor)(companyAdminId, user.department);
+            }
             const token = auth_service_1.AuthService.generateToken({
                 userId: user.id,
                 email: user.email,
                 role: user.role,
                 fullName: user.fullName,
+                isSuperAdmin: !!user.isSuperAdmin,
+                isSupervisor: isUserSupervisor,
+                department: user.department,
+                adminId: user.adminId,
             });
             res.json({
                 success: true,
                 data: {
-                    user,
+                    user: {
+                        ...user,
+                        isSupervisor: isUserSupervisor,
+                        departmentSupervisor,
+                        passwordChangeCount,
+                        lastPasswordChangedAt: lastPasswordChange?.createdAt || null,
+                    },
                     workspace: settings || { workspaceName: 'HROS' },
                     token,
                 },
@@ -704,13 +745,22 @@ class AuthController {
                 },
             });
             // Send OTP to user's or admin's registered email
-            await email_service_1.EmailService.sendPasswordResetOtp({
+            const emailResult = await email_service_1.EmailService.sendPasswordResetOtp({
                 to: user.email,
                 userName: user.fullName,
                 otp,
                 expiresMinutes: 10,
                 role: user.role,
             });
+            if (!emailResult.accepted) {
+                res.status(502).json({
+                    success: false,
+                    error: {
+                        message: 'Unable to deliver the OTP email right now. Please verify SMTP connectivity and try again.',
+                    },
+                });
+                return;
+            }
             await audit_service_1.AuditService.log({
                 actorId: user.id,
                 action: 'PASSWORD_RESET_OTP_REQUESTED',

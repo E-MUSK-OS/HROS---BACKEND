@@ -181,8 +181,10 @@ class NotificationService {
                     url: params.link || '/notifications',
                     priority: params.priority,
                     tag: params.type === client_1.NotificationType.CHAT_MESSAGE && params.metadata?.conversationId
-                        ? `chat-${params.metadata.conversationId}`
-                        : `hros-${params.type.toLowerCase()}`,
+                        ? (params.metadata?.messageId
+                            ? `chat-${params.metadata.conversationId}-${params.metadata.messageId}`
+                            : `chat-${params.metadata.conversationId}`)
+                        : `notif-${notification.id}`,
                     data: {
                         notificationId: notification.id,
                         type: params.type,

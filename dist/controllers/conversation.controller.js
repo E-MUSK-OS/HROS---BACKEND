@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ConversationController = void 0;
 const prisma_1 = require("../database/prisma");
 const socket_service_1 = require("../services/socket.service");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 const notification_service_1 = require("../services/notification.service");
 const client_1 = require("@prisma/client");
 // Resilient wrapper to ensure complete forward-compatibility across IDE language servers and generated schemas
@@ -27,7 +28,7 @@ class ConversationController {
                         memberships: {
                             include: {
                                 user: {
-                                    select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true },
+                                    select: { id: true, fullName: true, avatarUrl: true, email: true, jobTitle: true, role: true },
                                 },
                             },
                         },
@@ -57,9 +58,18 @@ class ConversationController {
             for (const row of unreadRows) {
                 unreadMap.set(row.conversationId, Number(row.unreadCount || 0));
             }
+            const participantIds = Array.from(new Set(conversations.flatMap((c) => c.memberships.map((m) => m.user.id))));
+            const supMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(participantIds);
             const conversationsWithUnread = conversations.map((c) => {
                 const unreadCount = unreadMap.get(c.id) || 0;
-                const otherMembers = c.memberships.filter((m) => m.userId !== userId);
+                const enrichedMemberships = c.memberships.map((m) => ({
+                    ...m,
+                    user: {
+                        ...m.user,
+                        isSupervisor: supMap.get(m.user.id) ?? false,
+                    },
+                }));
+                const otherMembers = enrichedMemberships.filter((m) => m.userId !== userId);
                 const lastMsg = c.messages?.[0];
                 let updatedMessages = c.messages;
                 if (lastMsg) {
@@ -78,6 +88,7 @@ class ConversationController {
                 }
                 return {
                     ...c,
+                    memberships: enrichedMemberships,
                     messages: updatedMessages,
                     unreadCount,
                 };
@@ -143,7 +154,7 @@ class ConversationController {
                 include: {
                     memberships: {
                         include: {
-                            user: { select: { id: true, fullName: true, avatarUrl: true, email: true } },
+                            user: { select: { id: true, fullName: true, avatarUrl: true, email: true, role: true } },
                         },
                     },
                 },
@@ -163,7 +174,7 @@ class ConversationController {
                 include: {
                     memberships: {
                         include: {
-                            user: { select: { id: true, fullName: true, avatarUrl: true, email: true } },
+                            user: { select: { id: true, fullName: true, avatarUrl: true, email: true, role: true } },
                         },
                     },
                 },
@@ -1209,10 +1220,18 @@ class ConversationController {
     // Create a new group conversation
     static async createGroupConversation(req, res, next) {
         try {
-            if (req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin) {
+            const isCallerSupervisor = req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin && Boolean(req.user.isSupervisor);
+            if (req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin && !isCallerSupervisor) {
                 res.status(403).json({
                     success: false,
-                    error: { message: 'Only administrators can create group channels.' },
+                    error: { message: 'Only administrators or department supervisors can create group channels.' },
+                });
+                return;
+            }
+            if (isCallerSupervisor && !req.user.department?.trim()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Your account must be assigned to a department to create a department group.' },
                 });
                 return;
             }
@@ -1228,14 +1247,34 @@ class ConversationController {
             }
             // Collect unique member IDs including current user
             const uniqueMemberIds = Array.from(new Set([currentUserId, ...memberIds]));
-            // Verify users exist and are active
+            if (uniqueMemberIds.length <= 2) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'A group chat must contain more than 2 users (select at least 2 colleagues).' },
+                });
+                return;
+            }
+            // Verify users exist and are active (and belong to supervisor's department if supervisor)
             const validUsers = await prisma_1.prisma.user.findMany({
                 where: {
                     id: { in: uniqueMemberIds },
                     status: { not: 'SUSPENDED' },
                 },
-                select: { id: true },
+                select: { id: true, department: true, role: true },
             });
+            if (isCallerSupervisor) {
+                const supDept = req.user.department.trim().toLowerCase();
+                const outsideDept = validUsers.filter((u) => u.id !== currentUserId &&
+                    u.role !== client_1.Role.ADMIN &&
+                    (u.department || '').trim().toLowerCase() !== supDept);
+                if (outsideDept.length > 0) {
+                    res.status(403).json({
+                        success: false,
+                        error: { message: 'Supervisors can only create group chats with Admin or users of their own department.' },
+                    });
+                    return;
+                }
+            }
             const validUserIds = validUsers.map((u) => u.id);
             if (!validUserIds.includes(currentUserId)) {
                 validUserIds.push(currentUserId);
@@ -1270,15 +1309,26 @@ class ConversationController {
                     },
                 },
             });
+            const supMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(validUserIds);
+            const enrichedConversation = {
+                ...conversation,
+                memberships: conversation.memberships.map((m) => ({
+                    ...m,
+                    user: {
+                        ...m.user,
+                        isSupervisor: supMap.get(m.user.id) ?? false,
+                    },
+                })),
+            };
             // Notify all other members about the new group conversation
             for (const uid of validUserIds) {
                 if (uid !== currentUserId) {
-                    socket_service_1.SocketService.notifyUser(uid, 'new_conversation', conversation);
+                    socket_service_1.SocketService.notifyUser(uid, 'new_conversation', enrichedConversation);
                 }
             }
             res.status(201).json({
                 success: true,
-                data: { conversation },
+                data: { conversation: enrichedConversation },
             });
         }
         catch (error) {
@@ -1288,10 +1338,11 @@ class ConversationController {
     // Add members to an existing group conversation
     static async addMembers(req, res, next) {
         try {
-            if (req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin) {
+            const isCallerSupervisor = req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin && Boolean(req.user.isSupervisor);
+            if (req.user.role !== client_1.Role.ADMIN && !req.user.isSuperAdmin && !isCallerSupervisor) {
                 res.status(403).json({
                     success: false,
-                    error: { message: 'Only administrators can add members to group channels.' },
+                    error: { message: 'Only administrators or department supervisors can add members to group channels.' },
                 });
                 return;
             }
@@ -1318,6 +1369,21 @@ class ConversationController {
             const existingMemberIds = new Set(conversation.memberships.map((m) => m.userId));
             const newMemberIds = userIds.filter((uid) => !existingMemberIds.has(uid));
             if (newMemberIds.length > 0) {
+                const addedUsers = await prisma_1.prisma.user.findMany({
+                    where: { id: { in: newMemberIds } },
+                    select: { id: true, fullName: true, department: true, role: true },
+                });
+                if (isCallerSupervisor) {
+                    const supDept = (req.user.department || '').trim().toLowerCase();
+                    const outsideDept = addedUsers.filter((u) => u.role !== client_1.Role.ADMIN && (u.department || '').trim().toLowerCase() !== supDept);
+                    if (outsideDept.length > 0) {
+                        res.status(403).json({
+                            success: false,
+                            error: { message: 'Supervisors can only add Admin or users from their own department.' },
+                        });
+                        return;
+                    }
+                }
                 await prisma_1.prisma.conversationMembership.createMany({
                     data: newMemberIds.map((uid) => ({
                         conversationId: id,
@@ -1325,6 +1391,20 @@ class ConversationController {
                     })),
                     skipDuplicates: true,
                 });
+                const addedNames = addedUsers.map((u) => u.fullName).join(', ');
+                if (addedNames) {
+                    const systemMsg = await prisma_1.prisma.message.create({
+                        data: {
+                            conversationId: id,
+                            senderId: currentUserId,
+                            content: `[SYSTEM] ${req.user.fullName} added ${addedNames} to the group`,
+                        },
+                        include: {
+                            sender: { select: { id: true, fullName: true, avatarUrl: true } },
+                        },
+                    });
+                    socket_service_1.SocketService.broadcastToConversation(id, 'new_message', systemMsg);
+                }
                 socket_service_1.SocketService.broadcastToConversation(id, 'members_updated', { conversationId: id });
                 for (const uid of newMemberIds) {
                     socket_service_1.SocketService.notifyUser(uid, 'new_conversation', { id });
@@ -1372,6 +1452,18 @@ class ConversationController {
                     userId: currentUserId,
                 },
             });
+            const systemMsg = await prisma_1.prisma.message.create({
+                data: {
+                    conversationId: id,
+                    senderId: currentUserId,
+                    content: `[SYSTEM] ${req.user.fullName} left the group`,
+                },
+                include: {
+                    sender: { select: { id: true, fullName: true, avatarUrl: true } },
+                },
+            });
+            socket_service_1.SocketService.broadcastToConversation(id, 'new_message', systemMsg);
+            socket_service_1.SocketService.broadcastToConversation(id, 'members_updated', { conversationId: id });
             socket_service_1.SocketService.broadcastToConversation(id, 'member_left', {
                 conversationId: id,
                 userId: currentUserId,

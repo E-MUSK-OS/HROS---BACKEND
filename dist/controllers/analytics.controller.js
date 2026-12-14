@@ -4,6 +4,33 @@ exports.AnalyticsController = void 0;
 const prisma_1 = require("../database/prisma");
 const client_1 = require("@prisma/client");
 class AnalyticsController {
+    static async countOverdueTasks(whereBase, now) {
+        const candidateTasks = await prisma_1.prisma.task.findMany({
+            where: {
+                ...whereBase,
+                dueDate: { not: null },
+                status: { not: client_1.TaskStatus.CANCELLED },
+            },
+            select: {
+                status: true,
+                dueDate: true,
+                completedAt: true,
+                updatedAt: true,
+            },
+        });
+        return candidateTasks.filter((t) => {
+            if (!t.dueDate)
+                return false;
+            if (t.status !== client_1.TaskStatus.COMPLETED) {
+                return new Date(t.dueDate) < now;
+            }
+            const done = new Date(t.completedAt || t.updatedAt);
+            const due = new Date(t.dueDate);
+            const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate()).getTime();
+            const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+            return doneDay > dueDay;
+        }).length;
+    }
     // Admin Dashboard summary metrics (scoped to the Company Admin's workspace)
     static async getAdminDashboard(req, res, next) {
         try {
@@ -63,12 +90,7 @@ class AnalyticsController {
                 prisma_1.prisma.invitation.count({ where: invitationWhere }),
                 prisma_1.prisma.project.count({ where: projectWhere }),
                 prisma_1.prisma.task.count({ where: taskWhere() }),
-                prisma_1.prisma.task.count({
-                    where: taskWhere({
-                        dueDate: { lt: now },
-                        status: { notIn: [client_1.TaskStatus.COMPLETED, client_1.TaskStatus.CANCELLED] },
-                    }),
-                }),
+                AnalyticsController.countOverdueTasks(taskWhere(), now),
                 prisma_1.prisma.task.count({
                     where: taskWhere({
                         dueDate: { gte: startOfDay, lte: endOfDay },
@@ -224,13 +246,7 @@ class AnalyticsController {
                         status: client_1.TaskStatus.COMPLETED,
                     },
                 }),
-                prisma_1.prisma.task.count({
-                    where: {
-                        assigneeId: userId,
-                        dueDate: { lt: now },
-                        status: { notIn: [client_1.TaskStatus.COMPLETED, client_1.TaskStatus.CANCELLED] },
-                    },
-                }),
+                AnalyticsController.countOverdueTasks({ assigneeId: userId }, now),
                 prisma_1.prisma.task.count({
                     where: {
                         assigneeId: userId,

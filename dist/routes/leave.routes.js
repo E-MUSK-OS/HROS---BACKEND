@@ -17,10 +17,17 @@ const createLeaveSchema = zod_1.z.object({
 const rejectLeaveSchema = zod_1.z.object({
     rejectionReason: zod_1.z.string().min(3, 'A reason for rejecting the leave is compulsory'),
 });
+const cancelRequestSchema = zod_1.z.object({
+    cancelReason: zod_1.z.string().min(3, 'Please provide a reason for cancelling the leave'),
+    cancelDates: zod_1.z.array(zod_1.z.string()).optional(),
+});
 router.use(auth_middleware_1.requireAuth);
 router.get('/', leave_controller_1.LeaveController.listLeaves);
 router.post('/', (0, validation_middleware_1.validateRequest)({ body: createLeaveSchema }), leave_controller_1.LeaveController.createLeave);
+router.post('/:id/cancel-request', (0, validation_middleware_1.validateRequest)({ body: cancelRequestSchema }), leave_controller_1.LeaveController.requestCancellation);
 router.patch('/:id/approve', role_middleware_1.requireAdmin, leave_controller_1.LeaveController.approveLeave);
 router.patch('/:id/reject', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: rejectLeaveSchema }), leave_controller_1.LeaveController.rejectLeave);
+router.patch('/:id/approve-cancel', role_middleware_1.requireAdmin, leave_controller_1.LeaveController.approveCancellation);
+router.patch('/:id/decline-cancel', role_middleware_1.requireAdmin, leave_controller_1.LeaveController.declineCancellation);
 router.delete('/:id', leave_controller_1.LeaveController.deleteLeave);
 exports.default = router;

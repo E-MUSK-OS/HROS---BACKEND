@@ -30,8 +30,8 @@ const updateMembersSchema = zod_1.z.object({
 router.use(auth_middleware_1.requireAuth);
 router.get('/', project_controller_1.ProjectController.listProjects);
 router.get('/:id', project_controller_1.ProjectController.getProject);
-router.post('/', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: createProjectSchema }), project_controller_1.ProjectController.createProject);
-router.put('/:id', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: updateProjectSchema }), project_controller_1.ProjectController.updateProject);
-router.put('/:id/members', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: updateMembersSchema }), project_controller_1.ProjectController.updateProjectMembers);
-router.delete('/:id', role_middleware_1.requireAdmin, project_controller_1.ProjectController.deleteProject);
+router.post('/', role_middleware_1.requireAdminOrSupervisor, (0, validation_middleware_1.validateRequest)({ body: createProjectSchema }), project_controller_1.ProjectController.createProject);
+router.put('/:id', role_middleware_1.requireAdminOrSupervisor, (0, validation_middleware_1.validateRequest)({ body: updateProjectSchema }), project_controller_1.ProjectController.updateProject);
+router.put('/:id/members', role_middleware_1.requireAdminOrSupervisor, (0, validation_middleware_1.validateRequest)({ body: updateMembersSchema }), project_controller_1.ProjectController.updateProjectMembers);
+router.delete('/:id', role_middleware_1.requireAdminOrSupervisor, project_controller_1.ProjectController.deleteProject);
 exports.default = router;

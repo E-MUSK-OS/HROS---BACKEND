@@ -4,6 +4,15 @@ import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { NotificationService } from '../services/notification.service';
 import { AccountStatus, LeaveStatus, NotificationType, Role } from '@prisma/client';
+import {
+  AttendanceDayInput,
+  calculateMonthlySalaryWithHolidays,
+  calculateSalaryFields,
+  getHolidaysForMonth,
+  round2,
+} from '../services/salaryCalculation.service';
+import { ensureAttendanceSchema } from '../database/ensureAttendanceSchema';
+export { calculateSalaryFields };
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -82,75 +91,6 @@ export async function ensureSalaryTable(): Promise<void> {
   salaryTableInitialized = true;
 }
 
-function round2(n: number): number {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
-export function calculateSalaryFields(input: {
-  month: number;
-  year: number;
-  basicSalary: number;
-  dailyHours: number;
-  workedHours?: number | null;
-  overtimeHours: number;
-  fullLeaveDays: number;
-  halfDays: number;
-  lessHours: number;
-  otherDeduction: number;
-  bonus: number;
-}) {
-  const daysInMonth = new Date(input.year, input.month, 0).getDate() || 30;
-  const basicSalary = Math.max(0, Number(input.basicSalary) || 0);
-  const dailyHours = Math.max(0.5, Number(input.dailyHours) || 8);
-  const monthlyHours = round2(dailyHours * daysInMonth);
-  const hasWorkedHours = input.workedHours !== undefined && input.workedHours !== null;
-  const overtimeHours = Math.max(0, Number(input.overtimeHours) || 0);
-  const otherDeduction = Math.max(0, Number(input.otherDeduction) || 0);
-  const bonus = Math.max(0, Number(input.bonus) || 0);
-
-  const perHourRate = round2(basicSalary / monthlyHours);
-  const overtimePay = round2(overtimeHours * perHourRate);
-
-  let fullLeaveDays = Math.max(0, Number(input.fullLeaveDays) || 0);
-  let halfDays = Math.max(0, Number(input.halfDays) || 0);
-  let lessHours = Math.max(0, Number(input.lessHours) || 0);
-  let workedHoursOut: number | null = null;
-  let totalDeduction = 0;
-
-  if (hasWorkedHours) {
-    workedHoursOut = round2(Math.max(0, Number(input.workedHours) || 0));
-    fullLeaveDays = 0;
-    halfDays = 0;
-    lessHours = round2(Math.max(0, monthlyHours - workedHoursOut));
-    totalDeduction = round2(lessHours * perHourRate + otherDeduction);
-  } else {
-    const leaveDeduction = fullLeaveDays * dailyHours * perHourRate;
-    const halfDayDeduction = halfDays * (dailyHours / 2) * perHourRate;
-    const lessHoursDeduction = lessHours * perHourRate;
-    totalDeduction = round2(leaveDeduction + halfDayDeduction + lessHoursDeduction + otherDeduction);
-    workedHoursOut = null;
-  }
-
-  const netSalary = round2(Math.max(0, basicSalary + overtimePay + bonus - totalDeduction));
-
-  return {
-    basicSalary: round2(basicSalary),
-    dailyHours: round2(dailyHours),
-    monthlyHours,
-    workedHours: workedHoursOut,
-    perHourRate,
-    overtimeHours: round2(overtimeHours),
-    overtimePay,
-    fullLeaveDays: round2(fullLeaveDays),
-    halfDays: round2(halfDays),
-    lessHours: round2(lessHours),
-    otherDeduction: round2(otherDeduction),
-    totalDeduction,
-    bonus: round2(bonus),
-    netSalary,
-  };
-}
-
 export class SalaryController {
   // Get salary list (Admin sees all company users; User sees only their own read-only salary + history)
   static async listSalaries(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -227,9 +167,15 @@ export class SalaryController {
       let approvedLeaves: any[] = [];
       let userSalaryConfigs: any[] = [];
       let userHistory: any[] = [];
+      let attendanceByUser = new Map<string, AttendanceDayInput[]>();
+
+      await ensureAttendanceSchema();
+      const monthHolidays = await getHolidaysForMonth(month, year);
+      const paidHolidayCount = monthHolidays.filter((h) => h.isPaid).length;
+      const daysInMonth = new Date(year, month, 0).getDate() || 30;
 
       if (userIds.length > 0) {
-        const [monthRows, latestRows, leaveRows, userSalRows] = await Promise.all([
+        const [monthRows, latestRows, leaveRows, userSalRows, attRows] = await Promise.all([
           prisma.$queryRawUnsafe<any[]>(
             `SELECT ${SALARY_SELECT_COLUMNS} FROM "SalaryRecord" WHERE "month" = $1 AND "year" = $2 AND "userId" = ANY($3::text[])`,
             month,
@@ -258,11 +204,24 @@ export class SalaryController {
             `SELECT "id", "basicSalary", "dailyHours" FROM "User" WHERE "id" = ANY($1::text[])`,
             userIds
           ),
+          prisma.$queryRawUnsafe<Array<AttendanceDayInput & { userId: string }>>(
+            `SELECT "userId", "attendanceDate", "totalMinutes", "overtimeMinutes", "normalizedStatus", "rawStatus", "inTime", "outTime"
+             FROM "AttendanceRecord"
+             WHERE "month" = $1 AND "year" = $2 AND "userId" = ANY($3::text[])`,
+            month,
+            year,
+            userIds
+          ),
         ]);
         monthRecords = monthRows;
         latestRecords = latestRows;
         approvedLeaves = leaveRows;
         userSalaryConfigs = userSalRows;
+        for (const ar of attRows) {
+          const list = attendanceByUser.get(ar.userId) || [];
+          list.push(ar);
+          attendanceByUser.set(ar.userId, list);
+        }
 
         if (!isAdminOrSuper) {
           const rawHistory = await prisma.$queryRawUnsafe<any[]>(
@@ -332,19 +291,40 @@ export class SalaryController {
           const effectiveBasic = profileBasic > 0 ? profileBasic : Number(saved.basicSalary) || 0;
           const effectiveDaily = userSal ? profileDaily : Number(saved.dailyHours) || 8;
           const hasSheetData = Boolean(saved.sheetUploaded);
-          const recalc = calculateSalaryFields({
-            month,
-            year,
-            basicSalary: effectiveBasic,
-            dailyHours: effectiveDaily,
-            workedHours: hasSheetData && saved.workedHours !== undefined ? saved.workedHours : null,
-            overtimeHours: hasSheetData ? Number(saved.overtimeHours) || 0 : 0,
-            fullLeaveDays: 0,
-            halfDays: 0,
-            lessHours: 0,
-            otherDeduction: Number(saved.otherDeduction) || 0,
-            bonus: Number(saved.bonus) || 0,
-          });
+          const userAttendance = attendanceByUser.get(u.id) || [];
+          const holidayAdjustedMonthlyHours = round2(
+            Math.max(0, effectiveDaily * daysInMonth - paidHolidayCount * effectiveDaily)
+          );
+
+          const recalc =
+            hasSheetData && saved.status !== 'PAID' && userAttendance.length > 0
+              ? calculateMonthlySalaryWithHolidays({
+                  month,
+                  year,
+                  basicSalary: effectiveBasic,
+                  dailyHours: effectiveDaily,
+                  attendanceRecords: userAttendance,
+                  holidays: monthHolidays,
+                  otherDeduction: Number(saved.otherDeduction) || 0,
+                  bonus: Number(saved.bonus) || 0,
+                })
+              : calculateSalaryFields({
+                  month,
+                  year,
+                  basicSalary: effectiveBasic,
+                  dailyHours: effectiveDaily,
+                  monthlyHours:
+                    saved.status === 'PAID' && saved.monthlyHours !== undefined
+                      ? Number(saved.monthlyHours)
+                      : holidayAdjustedMonthlyHours,
+                  workedHours: hasSheetData && saved.workedHours !== undefined ? saved.workedHours : null,
+                  overtimeHours: hasSheetData ? Number(saved.overtimeHours) || 0 : 0,
+                  fullLeaveDays: 0,
+                  halfDays: 0,
+                  lessHours: 0,
+                  otherDeduction: Number(saved.otherDeduction) || 0,
+                  bonus: Number(saved.bonus) || 0,
+                });
 
           return {
             user: u,
@@ -360,11 +340,15 @@ export class SalaryController {
 
         const defaultBasic = profileBasic > 0 ? profileBasic : prev ? Number(prev.basicSalary) || 0 : 0;
         const defaultDailyHours = userSal ? profileDaily : prev ? Number(prev.dailyHours) || 8 : 8;
+        const defaultMonthlyHours = round2(
+          Math.max(0, defaultDailyHours * daysInMonth - paidHolidayCount * defaultDailyHours)
+        );
         const calculated = calculateSalaryFields({
           month,
           year,
           basicSalary: defaultBasic,
           dailyHours: defaultDailyHours,
+          monthlyHours: defaultMonthlyHours,
           workedHours: null,
           overtimeHours: 0,
           fullLeaveDays: 0,
@@ -478,6 +462,16 @@ export class SalaryController {
       );
       const previousStatus = existingRows[0]?.status;
       const hasUploadedSheet = Boolean(existingRows[0]?.sheetUploaded);
+
+      if (previousStatus === 'PAID') {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Salary has already been marked as PAID and cannot be changed.',
+          },
+        });
+        return;
+      }
 
       if (cleanStatus === 'PAID' && !hasUploadedSheet) {
         res.status(400).json({

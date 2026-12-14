@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DepartmentController = void 0;
 const prisma_1 = require("../database/prisma");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
 class DepartmentController {
     // Admin: List all departments for current workspace with assigned users & pending invited members
     static async listDepartments(req, res, next) {
@@ -57,9 +58,14 @@ class DepartmentController {
                 orderBy: { createdAt: 'desc' },
             });
             // 4. Combine registered users + pending invited members
+            const [userSupMap, invSupMap] = await Promise.all([
+                (0, ensureSupervisorSchema_1.getUserSupervisorMap)(workspaceUsers.map((u) => u.id)),
+                (0, ensureSupervisorSchema_1.getInvitationSupervisorMap)(pendingInvitations.map((inv) => inv.id)),
+            ]);
             const allMembers = [
                 ...workspaceUsers.map((u) => ({
                     ...u,
+                    isSupervisor: userSupMap.get(u.id) ?? false,
                     isPendingInvite: false,
                 })),
                 ...pendingInvitations
@@ -74,6 +80,7 @@ class DepartmentController {
                     status: 'PENDING',
                     avatarUrl: null,
                     role: 'USER',
+                    isSupervisor: invSupMap.get(inv.id) ?? false,
                     isPendingInvite: true,
                 })),
             ];

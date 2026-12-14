@@ -3,7 +3,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const report_controller_1 = require("../controllers/report.controller");
 const auth_middleware_1 = require("../middlewares/auth.middleware");
-const role_middleware_1 = require("../middlewares/role.middleware");
 const validation_middleware_1 = require("../middlewares/validation.middleware");
 const zod_1 = require("zod");
 const router = (0, express_1.Router)();
@@ -32,5 +31,5 @@ router.get('/user-summaries', report_controller_1.ReportController.getUserSummar
 router.get('/user-summaries/:userId', report_controller_1.ReportController.getUserReportDetail);
 router.get('/:id', report_controller_1.ReportController.getReport);
 router.post('/', (0, validation_middleware_1.validateRequest)({ body: submitReportSchema }), report_controller_1.ReportController.submitReport);
-router.post('/:id/review', role_middleware_1.requireAdmin, (0, validation_middleware_1.validateRequest)({ body: reviewReportSchema }), report_controller_1.ReportController.reviewReport);
+router.post('/:id/review', (0, validation_middleware_1.validateRequest)({ body: reviewReportSchema }), report_controller_1.ReportController.reviewReport);
 exports.default = router;

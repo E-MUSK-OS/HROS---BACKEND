@@ -4,6 +4,8 @@ exports.UserController = void 0;
 const prisma_1 = require("../database/prisma");
 const audit_service_1 = require("../services/audit.service");
 const userCode_service_1 = require("../services/userCode.service");
+const ensureSupervisorSchema_1 = require("../database/ensureSupervisorSchema");
+const auth_middleware_1 = require("../middlewares/auth.middleware");
 const client_1 = require("@prisma/client");
 const ensureAttendanceSchema_1 = require("../database/ensureAttendanceSchema");
 let userSalaryColsReady = false;
@@ -105,10 +107,12 @@ class UserController {
                 ? await prisma_1.prisma.$queryRawUnsafe(`SELECT "id", "basicSalary", "dailyHours", "deviceEmployeeId" FROM "User" WHERE "id" = ANY($1::text[])`, memberIds)
                 : [];
             const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
+            const supervisorMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(memberIds);
             const enrichedMembers = members.map((m) => {
                 const s = salaryMap.get(m.id);
                 return {
                     ...m,
+                    isSupervisor: supervisorMap.get(m.id) ?? false,
                     basicSalary: s ? Number(s.basicSalary) || 0 : 0,
                     dailyHours: s ? Number(s.dailyHours) || 8 : 8,
                     deviceEmployeeId: s?.deviceEmployeeId ?? null,
@@ -494,7 +498,7 @@ class UserController {
             const id = req.params.id;
             const operator = req.user;
             const adminId = operator.userId;
-            const { role, department, jobTitle, basicSalary, dailyHours, deviceEmployeeId } = req.body;
+            const { role, isSupervisor, department, jobTitle, basicSalary, dailyHours, deviceEmployeeId } = req.body;
             const targetUser = await prisma_1.prisma.user.findUnique({
                 where: { id },
             });
@@ -594,6 +598,11 @@ class UserController {
                     status: true,
                 },
             });
+            if (isSupervisor !== undefined) {
+                const nextSupervisor = role === client_1.Role.ADMIN ? false : Boolean(isSupervisor);
+                await (0, ensureSupervisorSchema_1.setUserSupervisor)(id, nextSupervisor);
+            }
+            (0, auth_middleware_1.invalidateUserAuthCache)(id);
             if (basicSalary !== undefined || dailyHours !== undefined) {
                 const currentSalRows = await prisma_1.prisma.$queryRawUnsafe(`SELECT "basicSalary", "dailyHours" FROM "User" WHERE "id" = $1`, id);
                 const nextBasic = basicSalary !== undefined ? Math.max(0, Number(basicSalary) || 0) : Number(currentSalRows[0]?.basicSalary) || 0;
@@ -849,9 +858,14 @@ class UserController {
                 },
                 orderBy: { fullName: 'asc' },
             });
+            const supMap = await (0, ensureSupervisorSchema_1.getUserSupervisorMap)(users.map((u) => u.id));
+            const enrichedUsers = users.map((u) => ({
+                ...u,
+                isSupervisor: supMap.get(u.id) ?? false,
+            }));
             res.json({
                 success: true,
-                data: { users },
+                data: { users: enrichedUsers },
             });
         }
         catch (error) {

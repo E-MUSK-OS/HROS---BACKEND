@@ -7,7 +7,15 @@ import {
   filterParsedWorkbookByPeriod,
   formatMinutesToHHMM,
 } from '../services/biometricExcelParser.service';
-import { calculateSalaryFields, ensureSalaryTable } from './salary.controller';
+import { ensureSalaryTable } from './salary.controller';
+import {
+  AttendanceDayInput,
+  HolidayEntry,
+  calculateMonthlySalaryWithHolidays,
+  calculateSalaryFields,
+  getHolidaysForMonth,
+  hasEmployeePunchedIn,
+} from '../services/salaryCalculation.service';
 import { AuditService } from '../services/audit.service';
 import { Role } from '@prisma/client';
 
@@ -116,6 +124,28 @@ export class AttendanceImportController {
         year
       );
 
+      const monthHolidays = await getHolidaysForMonth(month, year);
+      const holidayByDate = new Map(monthHolidays.map((h) => [h.holidayDate, h]));
+
+      const annotateRecordWithHoliday = (rec: any) => {
+        const h = holidayByDate.get(rec.attendanceDate);
+        if (!h) return rec;
+        const punchedIn = hasEmployeePunchedIn(rec);
+        return {
+          ...rec,
+          holiday: {
+            id: h.id,
+            reason: h.reason,
+            isPaid: h.isPaid,
+          },
+          effectiveStatus: h.isPaid
+            ? 'Paid Holiday'
+            : punchedIn
+            ? 'Present'
+            : 'Unpaid Holiday',
+        };
+      };
+
       // Check duplicate file upload warning
       const priorBatches = await prisma.$queryRawUnsafe<Array<{ id: string; fileName: string; createdAt: Date }>>(
         `SELECT "id", "fileName", "createdAt"
@@ -179,7 +209,7 @@ export class AttendanceImportController {
             },
             nameMismatchWarning,
             summary: sec.summary,
-            records: sec.records,
+            records: sec.records.map(annotateRecordWithHoliday),
           });
         } else {
           unmatchedEmployees.push({
@@ -188,7 +218,7 @@ export class AttendanceImportController {
             headerRowNumber: sec.headerRowNumber,
             reason: `No employee in your company is mapped to Employee ID "${sec.deviceEmployeeId}".`,
             summary: sec.summary,
-            records: sec.records,
+            records: sec.records.map(annotateRecordWithHoliday),
           });
         }
       }
@@ -230,6 +260,7 @@ export class AttendanceImportController {
           matchedEmployees,
           unmatchedEmployees,
           unmappedCompanyEmployees,
+          holidays: monthHolidays,
           parseWarnings: parsed.parseWarnings,
         },
       });
@@ -556,7 +587,8 @@ export class AttendanceImportController {
           );
         }
 
-        // Recompute monthly SalaryRecord totals from persisted AttendanceRecord rows (prevents double-counting)
+        // Recompute monthly SalaryRecord totals from persisted AttendanceRecord rows + month holidays
+        const holidaysByPeriodCache = new Map<string, HolidayEntry[]>();
         for (const key of impactedUserMonths) {
           const [userId, yrStr, moStr] = key.split('|');
           const recYear = Number(yrStr);
@@ -564,18 +596,21 @@ export class AttendanceImportController {
           const emp = employeeById.get(userId);
           if (!emp) continue;
 
-          const aggRows = await tx.$queryRawUnsafe<Array<{ totalWorkedMins: string | number; totalOtMins: string | number }>>(
-            `SELECT COALESCE(SUM("totalMinutes"), 0) AS "totalWorkedMins",
-                    COALESCE(SUM("overtimeMinutes"), 0) AS "totalOtMins"
+          const periodKey = `${recYear}|${recMonth}`;
+          let monthHolidays = holidaysByPeriodCache.get(periodKey);
+          if (!monthHolidays) {
+            monthHolidays = await getHolidaysForMonth(recMonth, recYear, tx);
+            holidaysByPeriodCache.set(periodKey, monthHolidays);
+          }
+
+          const attendanceRows = (await tx.$queryRawUnsafe(
+            `SELECT "attendanceDate", "totalMinutes", "overtimeMinutes", "normalizedStatus", "rawStatus", "inTime", "outTime"
              FROM "AttendanceRecord"
              WHERE "userId" = $1 AND "month" = $2 AND "year" = $3`,
             userId,
             recMonth,
             recYear
-          );
-
-          const workedHours = round2(Number(aggRows[0]?.totalWorkedMins || 0) / 60);
-          const overtimeHours = round2(Number(aggRows[0]?.totalOtMins || 0) / 60);
+          )) as AttendanceDayInput[];
 
           const existingSalRows = await tx.$queryRawUnsafe<any[]>(
             `SELECT "otherDeduction", "bonus", "status", "remarks", "basicSalary", "dailyHours"
@@ -597,16 +632,13 @@ export class AttendanceImportController {
               ? Number(emp.dailyHours)
               : Number(existingSal?.dailyHours) || 8;
 
-          const calc = calculateSalaryFields({
+          const calc = calculateMonthlySalaryWithHolidays({
             month: recMonth,
             year: recYear,
             basicSalary,
             dailyHours,
-            workedHours,
-            overtimeHours,
-            fullLeaveDays: 0,
-            halfDays: 0,
-            lessHours: 0,
+            attendanceRecords: attendanceRows,
+            holidays: monthHolidays,
             otherDeduction: Number(existingSal?.otherDeduction || 0),
             bonus: Number(existingSal?.bonus || 0),
           });
@@ -926,7 +958,29 @@ export class AttendanceImportController {
         ...params
       );
 
-      res.json({ success: true, data: { records } });
+      const monthHolidays = await getHolidaysForMonth(month, year);
+      const holidayByDate = new Map(monthHolidays.map((h) => [h.holidayDate, h]));
+
+      const annotatedRecords = records.map((rec) => {
+        const h = holidayByDate.get(rec.attendanceDate);
+        if (!h) return rec;
+        const punchedIn = hasEmployeePunchedIn(rec);
+        return {
+          ...rec,
+          holiday: {
+            id: h.id,
+            reason: h.reason,
+            isPaid: h.isPaid,
+          },
+          effectiveStatus: h.isPaid
+            ? 'Paid Holiday'
+            : punchedIn
+            ? 'Present'
+            : 'Unpaid Holiday',
+        };
+      });
+
+      res.json({ success: true, data: { records: annotatedRecords, holidays: monthHolidays } });
     } catch (error) {
       next(error);
     }

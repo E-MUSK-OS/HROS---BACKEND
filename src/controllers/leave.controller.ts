@@ -4,6 +4,31 @@ import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { LeaveStatus, Role, NotificationType } from '@prisma/client';
+import { ensureHolidaysSchema } from '../database/ensureHolidaysSchema';
+
+function toUtcIsoDate(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function enumerateIsoDates(start: Date, end: Date): string[] {
+  const result: string[] = [];
+  const s = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
+  const e = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
+  const cursor = new Date(s);
+  while (cursor <= e) {
+    result.push(toUtcIsoDate(cursor));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return result;
+}
+
+function parsePartialCancelled(raw?: string | null): { dates: string[]; reason: string } | null {
+  if (!raw) return null;
+  const m = raw.match(/^\[PARTIAL_CANCELLED:([^\]]+)\]\s*(.*)$/);
+  if (!m) return null;
+  const dates = m[1].split(',').map((d) => d.trim()).filter(Boolean);
+  return { dates, reason: (m[2] || '').trim() };
+}
 
 export class LeaveController {
   // Create / Apply for leave
@@ -27,6 +52,30 @@ export class LeaveController {
 
       const parsedStart = new Date(startDate);
       const parsedEnd = endDate ? new Date(endDate) : new Date(startDate);
+
+      // Block leave applications on official holidays
+      await ensureHolidaysSchema();
+      const startIso = toUtcIsoDate(parsedStart);
+      const endIso = toUtcIsoDate(parsedEnd);
+      const conflictingHolidays = (await prisma.$queryRawUnsafe(
+        `SELECT TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason"
+         FROM "holidays"
+         WHERE "holiday_date" >= $1::date AND "holiday_date" <= $2::date
+         ORDER BY "holiday_date" ASC`,
+        startIso <= endIso ? startIso : endIso,
+        startIso <= endIso ? endIso : startIso
+      )) as Array<{ holidayDate: string; reason: string }>;
+
+      if (conflictingHolidays.length > 0) {
+        const first = conflictingHolidays[0];
+        res.status(400).json({
+          success: false,
+          error: {
+            message: `${first.holidayDate} is an official holiday (${first.reason}). You cannot apply for leave on an official holiday.`,
+          },
+        });
+        return;
+      }
 
       const leave = await prisma.leaveRequest.create({
         data: {
@@ -400,11 +449,14 @@ export class LeaveController {
     }
   }
 
-  // Request cancellation of an approved leave (User sends to Admin)
+  // Request cancellation of an approved leave (User sends to Admin, supports partial dates)
   static async requestCancellation(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const id = req.params.id as string;
-      const { cancelReason } = req.body;
+      const { cancelReason, cancelDates } = req.body as {
+        cancelReason: string;
+        cancelDates?: string[];
+      };
       const user = req.user!;
 
       if (!cancelReason || cancelReason.trim().length < 3) {
@@ -446,10 +498,40 @@ export class LeaveController {
         return;
       }
 
+      const allLeaveDates = enumerateIsoDates(new Date(leave.startDate), new Date(leave.endDate));
+      const prevPartial = parsePartialCancelled(leave.rejectionReason);
+      const prevCancelledSet = new Set(prevPartial?.dates || []);
+      const activeLeaveDates = allLeaveDates.filter((d) => !prevCancelledSet.has(d));
+
+      let normalizedCancelDates: string[] = [];
+      if (Array.isArray(cancelDates) && cancelDates.length > 0) {
+        const activeSet = new Set(activeLeaveDates);
+        normalizedCancelDates = Array.from(
+          new Set(cancelDates.map((d) => String(d).trim()).filter((d) => activeSet.has(d)))
+        ).sort();
+        if (normalizedCancelDates.length === 0) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'Selected cancellation dates must be within the active approved leave dates.' },
+          });
+          return;
+        }
+      }
+
+      const isPartial =
+        normalizedCancelDates.length > 0 && normalizedCancelDates.length < activeLeaveDates.length;
+      const prevPrefix =
+        prevPartial && prevPartial.dates.length > 0
+          ? `|PREV_CANCELLED:${prevPartial.dates.join(',')}`
+          : '';
+      const storedMarker = isPartial
+        ? `[CANCEL_REQUEST_DATES:${normalizedCancelDates.join(',')}${prevPrefix}] ${cancelReason.trim()}`
+        : `[CANCEL_REQUEST${prevPrefix}] ${cancelReason.trim()}`;
+
       const updated = await prisma.leaveRequest.update({
         where: { id },
         data: {
-          rejectionReason: `[CANCEL_REQUEST] ${cancelReason.trim()}`,
+          rejectionReason: storedMarker,
         },
         include: {
           user: {
@@ -470,13 +552,14 @@ export class LeaveController {
         select: { id: true },
       });
 
+      const dateSuffix = isPartial ? ` (${normalizedCancelDates.join(', ')})` : '';
       await Promise.all(
         admins.map((admin) =>
           NotificationService.create({
             userId: admin.id,
             actorId: user.userId,
             title: `Leave Cancellation Request: ${user.fullName}`,
-            message: `${user.fullName} wants to cancel their ${leave.leaveType} leave: "${cancelReason.trim()}"`,
+            message: `${user.fullName} wants to cancel their ${leave.leaveType} leave${dateSuffix}: "${cancelReason.trim()}"`,
             type: NotificationType.LEAVE_REQUEST,
             link: '/leaves',
           }).catch(() => {})
@@ -494,7 +577,7 @@ export class LeaveController {
     }
   }
 
-  // Admin approves cancellation -> removes the leave from DB & Admin Dashboard
+  // Admin approves cancellation -> supports full or partial-date cancellation
   static async approveCancellation(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const id = req.params.id as string;
@@ -506,7 +589,11 @@ export class LeaveController {
         return;
       }
 
-      if (!leave.rejectionReason?.startsWith('[CANCEL_REQUEST]')) {
+      const rawMarker = leave.rejectionReason || '';
+      const partialMatch = rawMarker.match(/^\[CANCEL_REQUEST_DATES:([^\]]+)\]\s*(.*)$/);
+      const fullMatch = rawMarker.match(/^\[CANCEL_REQUEST(?:\|PREV_CANCELLED:([^\]]+))?\]\s*(.*)$/);
+
+      if (!partialMatch && !fullMatch) {
         res.status(400).json({
           success: false,
           error: { message: 'No pending cancellation request found for this leave.' },
@@ -514,27 +601,86 @@ export class LeaveController {
         return;
       }
 
-      const cancelReasonText = leave.rejectionReason.replace(/^\[CANCEL_REQUEST\]\s*/, '').trim();
-      const updated = await prisma.leaveRequest.update({
-        where: { id },
-        data: {
-          status: LeaveStatus.REJECTED,
-          rejectionReason: cancelReasonText ? `[CANCELLED] ${cancelReasonText}` : '[CANCELLED] Cancellation approved',
-          reviewedBy: admin.fullName,
-          reviewedAt: new Date(),
-        },
-        include: {
-          user: {
-            select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+      let updated: any;
+      let newlyCancelledDates: string[] = [];
+
+      if (partialMatch) {
+        const [datesPart, prevPart] = partialMatch[1].split('|PREV_CANCELLED:');
+        newlyCancelledDates = datesPart
+          .split(',')
+          .map((d) => d.trim())
+          .filter(Boolean)
+          .sort();
+        const prevDates = prevPart
+          ? prevPart.split(',').map((d) => d.trim()).filter(Boolean)
+          : [];
+        const allCancelledSet = new Set([...prevDates, ...newlyCancelledDates]);
+        const allCancelledDates = Array.from(allCancelledSet).sort();
+        const cancelReasonText = (partialMatch[2] || '').trim();
+
+        const allLeaveDates = enumerateIsoDates(new Date(leave.startDate), new Date(leave.endDate));
+        const remainingDates = allLeaveDates.filter((d) => !allCancelledSet.has(d));
+
+        if (remainingDates.length === 0) {
+          updated = await prisma.leaveRequest.update({
+            where: { id },
+            data: {
+              status: LeaveStatus.REJECTED,
+              rejectionReason: cancelReasonText ? `[CANCELLED] ${cancelReasonText}` : '[CANCELLED] Cancellation approved',
+              reviewedBy: admin.fullName,
+              reviewedAt: new Date(),
+            },
+            include: {
+              user: {
+                select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+              },
+            },
+          });
+        } else {
+          // Keep ONE single LeaveRequest row and record the cancelled dates on it
+          updated = await prisma.leaveRequest.update({
+            where: { id },
+            data: {
+              status: LeaveStatus.APPROVED,
+              rejectionReason: `[PARTIAL_CANCELLED:${allCancelledDates.join(',')}] ${cancelReasonText}`,
+              reviewedBy: admin.fullName,
+              reviewedAt: new Date(),
+            },
+            include: {
+              user: {
+                select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+              },
+            },
+          });
+        }
+      } else {
+        const cancelReasonText = (fullMatch?.[2] || '').trim();
+        updated = await prisma.leaveRequest.update({
+          where: { id },
+          data: {
+            status: LeaveStatus.REJECTED,
+            rejectionReason: cancelReasonText ? `[CANCELLED] ${cancelReasonText}` : '[CANCELLED] Cancellation approved',
+            reviewedBy: admin.fullName,
+            reviewedAt: new Date(),
           },
-        },
-      });
+          include: {
+            user: {
+              select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },
+            },
+          },
+        });
+      }
+
+      const notifMsg =
+        newlyCancelledDates.length > 0
+          ? `Your cancellation request for ${newlyCancelledDates.join(', ')} was approved by ${admin.fullName}. Remaining leave dates stay approved.`
+          : `Your leave cancellation request was approved by ${admin.fullName}. Your leave has been marked as cancelled.`;
 
       await NotificationService.create({
         userId: leave.userId,
         actorId: admin.userId,
         title: 'Leave Cancellation Approved',
-        message: `Your leave cancellation request was approved by ${admin.fullName}. Your leave has been marked as cancelled.`,
+        message: notifMsg,
         type: NotificationType.LEAVE_APPROVED,
         link: '/leaves',
       }).catch(() => {});
@@ -562,9 +708,12 @@ export class LeaveController {
         return;
       }
 
+      const prevMatch = (leave.rejectionReason || '').match(/\|PREV_CANCELLED:([^\]]+)/);
+      const restoredReason = prevMatch ? `[PARTIAL_CANCELLED:${prevMatch[1]}] ` : null;
+
       const updated = await prisma.leaveRequest.update({
         where: { id },
-        data: { rejectionReason: null },
+        data: { rejectionReason: restoredReason },
         include: {
           user: {
             select: { id: true, fullName: true, email: true, avatarUrl: true, department: true, role: true },

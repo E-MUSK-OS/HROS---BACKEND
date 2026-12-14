@@ -1,9 +1,13 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.UploadController = void 0;
 const storage_service_1 = require("../services/storage.service");
 const prisma_1 = require("../database/prisma");
 const client_1 = require("@prisma/client");
+const path_1 = __importDefault(require("path"));
 class UploadController {
     // Upload a single file
     static async uploadFile(req, res, next) {
@@ -43,16 +47,21 @@ class UploadController {
     static async serveFile(req, res, next) {
         try {
             const fileKey = req.params.fileKey;
+            const attachment = await prisma_1.prisma.attachment.findFirst({
+                where: { fileKey },
+            });
             const filePath = storage_service_1.StorageService.getFilePath(fileKey);
             if (filePath) {
-                // Security: verify safe path
+                res.setHeader('X-Content-Type-Options', 'nosniff');
+                const safeInlineImages = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
+                const ext = path_1.default.extname(filePath).toLowerCase();
+                if (!safeInlineImages.has(ext)) {
+                    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(attachment?.fileName || path_1.default.basename(filePath))}"`);
+                }
                 res.sendFile(filePath);
                 return;
             }
             // If uploaded to Cloudinary, redirect to Cloudinary CDN URL
-            const attachment = await prisma_1.prisma.attachment.findFirst({
-                where: { fileKey },
-            });
             if (attachment?.fileUrl) {
                 res.redirect(attachment.fileUrl);
                 return;

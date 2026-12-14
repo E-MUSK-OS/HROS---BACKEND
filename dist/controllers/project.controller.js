@@ -26,11 +26,14 @@ class ProjectController {
                     });
                 }
                 else {
-                    // Regular user: projects where they are an active member
+                    // Regular user / Supervisor: projects they created/own OR are a member OR have tasks assigned
                     andConditions.push({
-                        members: {
-                            some: { userId: user.userId },
-                        },
+                        OR: [
+                            { creatorId: user.userId },
+                            { ownerId: user.userId },
+                            { members: { some: { userId: user.userId } } },
+                            { tasks: { some: { assigneeId: user.userId } } },
+                        ],
                     });
                 }
             }
@@ -64,6 +67,11 @@ class ProjectController {
                             tasks: true,
                         },
                     },
+                    tasks: {
+                        select: {
+                            assigneeId: true,
+                        },
+                    },
                 },
                 orderBy: { updatedAt: 'desc' },
             });
@@ -77,10 +85,23 @@ class ProjectController {
                     },
                 });
                 const progressPercentage = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+                const workingIds = new Set();
+                for (const m of project.members) {
+                    const isOwnerOrCreator = m.userId === project.creatorId || m.userId === project.ownerId || m.role === client_1.ProjectRole.OWNER;
+                    if (!isOwnerOrCreator) {
+                        workingIds.add(m.userId);
+                    }
+                }
+                for (const t of project.tasks) {
+                    if (t.assigneeId) {
+                        workingIds.add(t.assigneeId);
+                    }
+                }
                 return {
                     ...project,
                     completedTasksCount: completedTasks,
                     progress: progressPercentage,
+                    assignedTeamCount: workingIds.size,
                 };
             }));
             res.json({
@@ -116,7 +137,7 @@ class ProjectController {
                     tasks: {
                         include: {
                             assignee: {
-                                select: { id: true, fullName: true, avatarUrl: true },
+                                select: { id: true, fullName: true, avatarUrl: true, jobTitle: true, department: true },
                             },
                         },
                         orderBy: { createdAt: 'desc' },
@@ -144,7 +165,8 @@ class ProjectController {
                 }
                 else {
                     const isMember = project.members.some((m) => m.userId === user.userId);
-                    if (!isMember) {
+                    const hasAssignedTask = project.tasks.some((t) => t.assigneeId === user.userId);
+                    if (!isMember && !hasAssignedTask) {
                         res.status(403).json({
                             success: false,
                             error: { message: 'Access denied. You are not a member of this project.' },
@@ -177,14 +199,23 @@ class ProjectController {
         try {
             const { name, description, status, startDate, targetEndDate, ownerId, memberIds } = req.body;
             const operator = req.user;
+            const isCallerSupervisor = operator.role !== client_1.Role.ADMIN && !operator.isSuperAdmin && Boolean(operator.isSupervisor);
+            const workspaceAdminId = operator.role === client_1.Role.ADMIN ? operator.userId : (operator.adminId || operator.userId);
+            if (isCallerSupervisor && !operator.department?.trim()) {
+                res.status(400).json({
+                    success: false,
+                    error: { message: 'Your account must be assigned to a department to create a department project.' },
+                });
+                return;
+            }
             // Validate ownerId belongs to this admin's company if provided
             if (ownerId && !operator.isSuperAdmin) {
                 const ownerUser = await prisma_1.prisma.user.findFirst({
                     where: {
                         id: ownerId,
                         OR: [
-                            { adminId: operator.userId },
-                            { id: operator.userId },
+                            { adminId: workspaceAdminId },
+                            { id: workspaceAdminId },
                         ],
                     },
                 });
@@ -216,20 +247,30 @@ class ProjectController {
                 },
             });
             // Add members if specified (validate they belong to this company)
-            let initialMemberIds = Array.from(new Set([operator.userId, ...(memberIds || [])]));
-            if (!operator.isSuperAdmin && memberIds && memberIds.length > 0) {
+            // Do not auto-add the project creator/owner as a team member unless they are working on tasks
+            let initialMemberIds = Array.from(new Set(memberIds || []));
+            if (!operator.isSuperAdmin && initialMemberIds.length > 0) {
                 const validMembers = await prisma_1.prisma.user.findMany({
                     where: {
-                        id: { in: memberIds },
+                        id: { in: initialMemberIds },
                         OR: [
-                            { adminId: operator.userId },
-                            { id: operator.userId },
+                            { adminId: workspaceAdminId },
+                            { id: workspaceAdminId },
                         ],
+                        ...(isCallerSupervisor && operator.department
+                            ? { department: { equals: operator.department.trim(), mode: 'insensitive' } }
+                            : {}),
                     },
                     select: { id: true },
                 });
                 const validSet = new Set(validMembers.map((m) => m.id));
-                validSet.add(operator.userId);
+                if (isCallerSupervisor && initialMemberIds.some((id) => !validSet.has(id))) {
+                    res.status(403).json({
+                        success: false,
+                        error: { message: 'Supervisors can only assign members from their own department.' },
+                    });
+                    return;
+                }
                 initialMemberIds = initialMemberIds.filter((id) => validSet.has(id));
             }
             for (const mId of initialMemberIds) {
@@ -332,14 +373,19 @@ class ProjectController {
                     });
                     return;
                 }
-                // Verify member IDs belong to this company
+                const isCallerSupervisor = operator.role !== client_1.Role.ADMIN && Boolean(operator.isSupervisor);
+                const workspaceAdminId = operator.role === client_1.Role.ADMIN ? operator.userId : (operator.adminId || operator.userId);
+                // Verify member IDs belong to this company (and department if Supervisor)
                 const validMembers = await prisma_1.prisma.user.findMany({
                     where: {
                         id: { in: userIds },
                         OR: [
-                            { adminId: operator.userId },
-                            { id: operator.userId },
+                            { adminId: workspaceAdminId },
+                            { id: workspaceAdminId },
                         ],
+                        ...(isCallerSupervisor && operator.department
+                            ? { department: { equals: operator.department.trim(), mode: 'insensitive' } }
+                            : {}),
                     },
                     select: { id: true },
                 });
@@ -348,7 +394,11 @@ class ProjectController {
                 if (invalid.length > 0) {
                     res.status(400).json({
                         success: false,
-                        error: { message: 'Cannot add team members that do not belong to your company.' },
+                        error: {
+                            message: isCallerSupervisor
+                                ? 'Supervisors can only add team members from their own department.'
+                                : 'Cannot add team members that do not belong to your company.',
+                        },
                     });
                     return;
                 }
