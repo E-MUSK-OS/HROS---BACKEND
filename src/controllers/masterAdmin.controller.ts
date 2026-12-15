@@ -7,7 +7,7 @@ import { NotificationService } from '../services/notification.service';
 import { AuditService } from '../services/audit.service';
 import { AuthService } from '../services/auth.service';
 import { UserCodeService } from '../services/userCode.service';
-import { config } from '../config';
+import { config, getAuthCookieOptions } from '../config';
 
 export class MasterAdminController {
   // 1. Overview Statistics
@@ -269,7 +269,20 @@ export class MasterAdminController {
         inProgressTasks: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
         todoTasks: tasks.filter((t) => t.status === 'TODO').length,
         inReviewTasks: tasks.filter((t) => t.status === 'IN_REVIEW').length,
-        overdueTasks: tasks.filter((t) => t.status !== 'COMPLETED' && t.dueDate && new Date(t.dueDate) < now).length,
+        overdueTasks: tasks.filter((t) => {
+          if (!t.dueDate) return false;
+          if (t.status !== 'COMPLETED' && t.status !== 'CANCELLED') {
+            return new Date(t.dueDate) < now;
+          }
+          if (t.status === 'COMPLETED') {
+            const done = new Date(t.completedAt || t.updatedAt);
+            const due = new Date(t.dueDate);
+            const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate()).getTime();
+            const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+            return doneDay > dueDay;
+          }
+          return false;
+        }).length,
       };
 
       res.json({
@@ -827,12 +840,7 @@ export class MasterAdminController {
         isSuperAdmin: true,
       });
 
-      res.cookie('token', token, {
-        httpOnly: true,
-        secure: config.env === 'production',
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      res.cookie('token', token, getAuthCookieOptions());
 
       await AuditService.log({
         actorId: user.id,
@@ -980,12 +988,7 @@ export class MasterAdminController {
         isSuperAdmin: true,
       });
 
-      res.cookie('token', token, {
-        httpOnly: true,
-        secure: config.env === 'production',
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      res.cookie('token', token, getAuthCookieOptions());
 
       await AuditService.log({
         actorId: masterUser.id,

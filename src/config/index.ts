@@ -92,11 +92,16 @@ export const isAllowedOrigin = (origin: string | undefined): boolean => {
     return true;
   }
 
-  // Allow Vercel preview & production deployments for this project
-  if (/^https:\/\/hros-frontend(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(normalizedOrigin)) {
-    return true;
-  }
-
   return false;
 };
+
+export function getAuthCookieOptions() {
+  const isProd = config.env === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  };
+}
 

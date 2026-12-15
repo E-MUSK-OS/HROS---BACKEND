@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
-import { ProjectStatus, ProjectRole, Role, TaskStatus, ConversationType } from '@prisma/client';
+import { NotificationService } from '../services/notification.service';
+import { ProjectStatus, ProjectRole, Role, TaskStatus, ConversationType, NotificationType } from '@prisma/client';
 
 export class ProjectController {
   // List projects (Company Admin sees company projects; User sees projects where they are a member)
@@ -301,6 +302,18 @@ export class ProjectController {
             role: mId === operator.userId ? ProjectRole.OWNER : ProjectRole.MEMBER,
           },
         });
+        if (mId !== operator.userId) {
+          await NotificationService.create({
+            userId: mId,
+            actorId: operator.userId,
+            title: `📁 Added to Project: ${project.name}`,
+            message: `${operator.fullName} added you to project "${project.name}".`,
+            type: NotificationType.SYSTEM_ALERT,
+            link: `/projects/${project.id}`,
+            priority: 'HIGH',
+            metadata: { projectId: project.id },
+          }).catch(() => {});
+        }
       }
 
       await AuditService.log({
@@ -437,6 +450,13 @@ export class ProjectController {
         }
       }
 
+      const existingMemberships = await prisma.projectMembership.findMany({
+        where: { projectId: id },
+        select: { userId: true },
+      });
+      const existingMemberIds = new Set(existingMemberships.map((m) => m.userId));
+      const uniqueIds = Array.from(new Set(userIds as string[]));
+
       // Sync members transactionally
       await prisma.$transaction(async (tx) => {
         // Remove existing memberships
@@ -445,7 +465,6 @@ export class ProjectController {
         });
 
         // Add new memberships
-        const uniqueIds = Array.from(new Set(userIds as string[]));
         for (const uId of uniqueIds) {
           await tx.projectMembership.create({
             data: {
@@ -456,6 +475,38 @@ export class ProjectController {
           });
         }
       });
+
+      // Send live notification to newly added and removed project members
+      const actor = req.user!;
+      const uniqueSet = new Set(uniqueIds);
+      for (const uId of uniqueIds) {
+        if (!existingMemberIds.has(uId) && uId !== actor.userId) {
+          await NotificationService.create({
+            userId: uId,
+            actorId: actor.userId,
+            title: `📁 Added to Project: ${project.name}`,
+            message: `${actor.fullName} added you to project "${project.name}".`,
+            type: NotificationType.SYSTEM_ALERT,
+            link: `/projects/${project.id}`,
+            priority: 'HIGH',
+            metadata: { projectId: project.id },
+          }).catch(() => {});
+        }
+      }
+      for (const oldId of existingMemberIds) {
+        if (!uniqueSet.has(oldId) && oldId !== actor.userId) {
+          await NotificationService.create({
+            userId: oldId,
+            actorId: actor.userId,
+            title: `📁 Removed from Project: ${project.name}`,
+            message: `${actor.fullName} removed you from project "${project.name}".`,
+            type: NotificationType.SYSTEM_ALERT,
+            link: `/projects`,
+            priority: 'HIGH',
+            metadata: { projectId: project.id },
+          }).catch(() => {});
+        }
+      }
 
       await AuditService.log({
         actorId: req.user!.userId,

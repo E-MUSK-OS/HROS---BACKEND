@@ -7,7 +7,7 @@ import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { UserCodeService } from '../services/userCode.service';
-import { config } from '../config';
+import { config, getAuthCookieOptions } from '../config';
 import { invalidateUserAuthCache } from '../middlewares/auth.middleware';
 import { Role, AccountStatus, NotificationType } from '@prisma/client';
 
@@ -114,12 +114,7 @@ export class AuthController {
         fullName: admin.fullName,
       });
 
-      res.cookie('token', token, {
-        httpOnly: true,
-        secure: config.env === 'production',
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      res.cookie('token', token, getAuthCookieOptions());
 
       await AuditService.log({
         actorId: admin.id,
@@ -578,12 +573,7 @@ export class AuthController {
         adminId: user.adminId,
       });
 
-      res.cookie('token', token, {
-        httpOnly: true,
-        secure: config.env === 'production',
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      res.cookie('token', token, getAuthCookieOptions());
 
       await AuditService.log({
         actorId: user.id,

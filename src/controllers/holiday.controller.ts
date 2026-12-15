@@ -28,6 +28,26 @@ function isValidIsoDate(val: string): boolean {
   );
 }
 
+export async function isMonthPaidAndClosed(month: number, year: number): Promise<boolean> {
+  const now = new Date();
+  const isMonthOver =
+    year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1);
+  if (!isMonthOver) return false;
+
+  const rows = (await prisma.$queryRawUnsafe(
+    `SELECT COUNT(*)::int AS "total",
+            COUNT(*) FILTER (WHERE "status" = 'PAID')::int AS "paid"
+     FROM "SalaryRecord"
+     WHERE "month" = $1 AND "year" = $2`,
+    month,
+    year
+  )) as Array<{ total: number; paid: number }>;
+
+  const total = Number(rows[0]?.total || 0);
+  const paid = Number(rows[0]?.paid || 0);
+  return total > 0 && paid === total;
+}
+
 export class HolidayController {
   /**
    * GET /api/v1/holidays?month=12&year=2026
@@ -86,9 +106,14 @@ export class HolidayController {
         createdAt: r.created_at,
       }));
 
+      let isMonthLocked = false;
+      if (monthParam && yearParam && monthParam >= 1 && monthParam <= 12 && yearParam >= 2000 && yearParam <= 2100) {
+        isMonthLocked = await isMonthPaidAndClosed(monthParam, yearParam);
+      }
+
       res.json({
         success: true,
-        data: { holidays },
+        data: { holidays, isMonthLocked },
       });
     } catch (error) {
       next(error);
@@ -131,6 +156,16 @@ export class HolidayController {
           res.status(400).json({
             success: false,
             error: { message: `Invalid date format "${d}". Expected YYYY-MM-DD.` },
+          });
+          return;
+        }
+        const { month, year } = parseMonthYearFromIso(d);
+        if (await isMonthPaidAndClosed(month, year)) {
+          res.status(400).json({
+            success: false,
+            error: {
+              message: `Cannot add or edit holidays for ${d} because that month is over and all employee salaries have been paid.`,
+            },
           });
           return;
         }
@@ -252,11 +287,32 @@ export class HolidayController {
       }
 
       const existing = existingRows[0];
+      const oldPeriodCheck = parseMonthYearFromIso(existing.holiday_date);
+      if (await isMonthPaidAndClosed(oldPeriodCheck.month, oldPeriodCheck.year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Cannot edit this holiday because the month is over and all employee salaries have been paid.',
+          },
+        });
+        return;
+      }
+
       const nextDate = holidayDate ? String(holidayDate).trim() : existing.holiday_date;
       if (!isValidIsoDate(nextDate)) {
         res.status(400).json({
           success: false,
           error: { message: `Invalid date format "${nextDate}". Expected YYYY-MM-DD.` },
+        });
+        return;
+      }
+      const newPeriodCheck = parseMonthYearFromIso(nextDate);
+      if (await isMonthPaidAndClosed(newPeriodCheck.month, newPeriodCheck.year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: `Cannot move holiday to ${nextDate} because that month is over and all employee salaries have been paid.`,
+          },
         });
         return;
       }
@@ -361,6 +417,33 @@ export class HolidayController {
 
       const authUser = req.user!;
       const id = String(req.params.id || '').trim();
+
+      const existingRows = (await prisma.$queryRawUnsafe(
+        `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date"
+         FROM "holidays"
+         WHERE "id" = $1
+         LIMIT 1`,
+        id
+      )) as Array<{ id: string; holiday_date: string }>;
+
+      if (existingRows.length === 0) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Holiday not found.' },
+        });
+        return;
+      }
+
+      const existingPeriod = parseMonthYearFromIso(existingRows[0].holiday_date);
+      if (await isMonthPaidAndClosed(existingPeriod.month, existingPeriod.year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Cannot delete this holiday because the month is over and all employee salaries have been paid.',
+          },
+        });
+        return;
+      }
 
       const deletedRows = (await prisma.$queryRawUnsafe(
         `DELETE FROM "holidays"

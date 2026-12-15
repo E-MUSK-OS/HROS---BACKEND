@@ -8,6 +8,7 @@ import {
   formatMinutesToHHMM,
 } from '../services/biometricExcelParser.service';
 import { ensureSalaryTable } from './salary.controller';
+import { isMonthPaidAndClosed } from './holiday.controller';
 import {
   AttendanceDayInput,
   HolidayEntry,
@@ -117,6 +118,16 @@ export class AttendanceImportController {
 
       const month = requestedExists ? reqMonth! : fallbackPeriod.month;
       const year = requestedExists ? reqYear! : fallbackPeriod.year;
+
+      if (await isMonthPaidAndClosed(month, year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Cannot upload or modify punching sheet because this month is over and all employee salaries have been paid.',
+          },
+        });
+        return;
+      }
 
       const { employees: periodEmployees, filteredOutRecordsCount } = filterParsedWorkbookByPeriod(
         parsed,
@@ -334,6 +345,16 @@ export class AttendanceImportController {
             };
       const month = requestedExists ? reqMonth! : fallbackPeriod.month;
       const year = requestedExists ? reqYear! : fallbackPeriod.year;
+
+      if (await isMonthPaidAndClosed(month, year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Cannot upload or modify punching sheet because this month is over and all employee salaries have been paid.',
+          },
+        });
+        return;
+      }
 
       const { employees: periodEmployees } = filterParsedWorkbookByPeriod(parsed, month, year);
 
@@ -759,6 +780,16 @@ export class AttendanceImportController {
         res.status(400).json({
           success: false,
           error: { message: 'Valid month (1-12) and year are required.' },
+        });
+        return;
+      }
+
+      if (await isMonthPaidAndClosed(month, year)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Cannot remove punching sheet because this month is over and all employee salaries have been paid.',
+          },
         });
         return;
       }

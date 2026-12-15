@@ -5,7 +5,7 @@ import { EmailService } from '../services/email.service';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
-import { config } from '../config';
+import { config, getAuthCookieOptions } from '../config';
 import { UserCodeService } from '../services/userCode.service';
 import { ensureAttendanceSchema, normalizeDeviceEmployeeId } from '../database/ensureAttendanceSchema';
 import { getInvitationSupervisorMap, setInvitationSupervisor, setUserSupervisor } from '../database/ensureSupervisorSchema';
@@ -813,12 +813,7 @@ export class InvitationController {
         adminId: newUser.adminId,
       });
 
-      res.cookie('token', authToken, {
-        httpOnly: true,
-        secure: config.env === 'production',
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      res.cookie('token', authToken, getAuthCookieOptions());
 
       await AuditService.log({
         actorId: newUser.id,
