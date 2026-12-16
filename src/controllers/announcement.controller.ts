@@ -17,6 +17,7 @@ export class AnnouncementController {
           andConditions.push({
             OR: [
               { authorId: user.userId },
+              { author: { adminId: user.userId } },
               { author: { isSuperAdmin: true } },
             ],
           });
@@ -28,7 +29,12 @@ export class AnnouncementController {
           });
           const adminId = userRec?.adminId;
           if (adminId) {
-            andConditions.push({ authorId: adminId });
+            andConditions.push({
+              OR: [
+                { authorId: adminId },
+                { author: { adminId } },
+              ],
+            });
           } else {
             andConditions.push({ id: '__none__' });
           }

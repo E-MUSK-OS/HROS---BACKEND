@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { SalaryController } from '../controllers/salary.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
+import { requireAdminOrPermission } from '../middlewares/role.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
 
@@ -47,8 +47,8 @@ const importSheetSchema = z.object({
 router.use(requireAuth);
 
 router.get('/', SalaryController.listSalaries);
-router.post('/import-sheet', requireAdmin, validateRequest({ body: importSheetSchema }), SalaryController.importPunchingSheet);
-router.put('/:userId', requireAdmin, validateRequest({ body: upsertSalarySchema }), SalaryController.upsertSalary);
+router.post('/import-sheet', requireAdminOrPermission('manage_salary'), validateRequest({ body: importSheetSchema }), SalaryController.importPunchingSheet);
+router.put('/:userId', requireAdminOrPermission('manage_salary'), validateRequest({ body: upsertSalarySchema }), SalaryController.upsertSalary);
 
 export default router;
 

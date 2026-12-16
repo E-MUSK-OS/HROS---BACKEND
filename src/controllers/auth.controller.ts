@@ -3,6 +3,7 @@ import { prisma } from '../database/prisma';
 import { AuthService } from '../services/auth.service';
 import { EmailService } from '../services/email.service';
 import { ensureSupervisorSchema, getDepartmentSupervisor, getUserSupervisorMap } from '../database/ensureSupervisorSchema';
+import { getUserPermissionsMap } from '../database/ensurePermissionsSchema';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
@@ -559,8 +560,12 @@ export class AuthController {
         });
       }
 
-      const loginSupervisorMap = await getUserSupervisorMap([user.id]);
+      const [loginSupervisorMap, loginPermissionsMap] = await Promise.all([
+        getUserSupervisorMap([user.id]),
+        getUserPermissionsMap([user.id]),
+      ]);
       const isUserSupervisor = loginSupervisorMap.get(user.id) ?? false;
+      const userPermissions = loginPermissionsMap.get(user.id) ?? [];
 
       const token = AuthService.generateToken({
         userId: user.id,
@@ -595,8 +600,11 @@ export class AuthController {
             role: user.role,
             isSuperAdmin,
             isSupervisor: isUserSupervisor,
+            permissions: userPermissions,
             department: user.department,
             jobTitle: user.jobTitle,
+            phone: user.phone,
+            timezone: user.timezone,
             avatarUrl: user.avatarUrl,
             dateOfBirth: user.dateOfBirth,
             showBirthdayToTeam: user.showBirthdayToTeam,
@@ -689,8 +697,12 @@ export class AuthController {
         }),
       ]);
 
-      const meSupervisorMap = await getUserSupervisorMap([user.id]);
+      const [meSupervisorMap, mePermissionsMap] = await Promise.all([
+        getUserSupervisorMap([user.id]),
+        getUserPermissionsMap([user.id]),
+      ]);
       const isUserSupervisor = meSupervisorMap.get(user.id) ?? false;
+      const userPermissions = mePermissionsMap.get(user.id) ?? [];
 
       let departmentSupervisor: { id: string; fullName: string; userCode: string | null; email: string; jobTitle: string | null } | null = null;
       if (user.department && (user.adminId || user.role === Role.ADMIN)) {
@@ -715,6 +727,7 @@ export class AuthController {
           user: {
             ...user,
             isSupervisor: isUserSupervisor,
+            permissions: userPermissions,
             departmentSupervisor,
             passwordChangeCount,
             lastPasswordChangedAt: lastPasswordChange?.createdAt || null,

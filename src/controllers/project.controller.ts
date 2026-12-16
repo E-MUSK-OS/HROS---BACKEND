@@ -16,18 +16,31 @@ export class ProjectController {
 
       const andConditions: any[] = [];
 
-      // Multi-tenant Company Isolation
+      // Multi-tenant Company Isolation: all members of a company workspace can see all projects created in their workspace
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
-          // Company Admin: only their company's projects (created or owned by this admin)
           andConditions.push({
             OR: [
               { creatorId: user.userId },
               { ownerId: user.userId },
+              { creator: { adminId: user.userId } },
+              { owner: { adminId: user.userId } },
+            ],
+          });
+        } else if (user.adminId) {
+          andConditions.push({
+            OR: [
+              { creatorId: user.adminId },
+              { ownerId: user.adminId },
+              { creator: { adminId: user.adminId } },
+              { owner: { adminId: user.adminId } },
+              { creatorId: user.userId },
+              { ownerId: user.userId },
+              { members: { some: { userId: user.userId } } },
+              { tasks: { some: { assigneeId: user.userId } } },
             ],
           });
         } else {
-          // Regular user / Supervisor: projects they created/own OR are a member OR have tasks assigned
           andConditions.push({
             OR: [
               { creatorId: user.userId },
@@ -134,10 +147,10 @@ export class ProjectController {
         where: { id },
         include: {
           owner: {
-            select: { id: true, fullName: true, email: true, avatarUrl: true },
+            select: { id: true, fullName: true, email: true, avatarUrl: true, adminId: true },
           },
           creator: {
-            select: { id: true, fullName: true, email: true },
+            select: { id: true, fullName: true, email: true, adminId: true },
           },
           members: {
             include: {
@@ -165,11 +178,15 @@ export class ProjectController {
         return;
       }
 
-      // Check authorization: SuperAdmin, or Company Admin of this project, or member
+      // Check authorization: SuperAdmin, or Company Admin/Member of this workspace
       if (!user.isSuperAdmin) {
         if (user.role === Role.ADMIN) {
-          const isOwnerOrCreator = project.creatorId === user.userId || project.ownerId === user.userId;
-          if (!isOwnerOrCreator) {
+          const isCompanyProject =
+            project.creatorId === user.userId ||
+            project.ownerId === user.userId ||
+            project.creator?.adminId === user.userId ||
+            project.owner?.adminId === user.userId;
+          if (!isCompanyProject) {
             res.status(403).json({
               success: false,
               error: { message: 'Access denied. This project does not belong to your company.' },
@@ -177,12 +194,18 @@ export class ProjectController {
             return;
           }
         } else {
+          const isSameCompany =
+            Boolean(user.adminId) &&
+            (project.creatorId === user.adminId ||
+              project.ownerId === user.adminId ||
+              project.creator?.adminId === user.adminId ||
+              project.owner?.adminId === user.adminId);
           const isMember = project.members.some((m) => m.userId === user.userId);
           const hasAssignedTask = project.tasks.some((t) => t.assigneeId === user.userId);
-          if (!isMember && !hasAssignedTask) {
+          if (!isSameCompany && !isMember && !hasAssignedTask) {
             res.status(403).json({
               success: false,
-              error: { message: 'Access denied. You are not a member of this project.' },
+              error: { message: 'Access denied. You do not have access to this project.' },
             });
             return;
           }

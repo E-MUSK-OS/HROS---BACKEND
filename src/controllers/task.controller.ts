@@ -406,6 +406,19 @@ export class TaskController {
         return;
       }
 
+      if (task.status === TaskStatus.IN_REVIEW) {
+        const isAllowedReviewTransition =
+          task.creatorId === user.userId &&
+          (status === TaskStatus.COMPLETED || status === TaskStatus.IN_PROGRESS);
+        if (!isAllowedReviewTransition) {
+          res.status(400).json({
+            success: false,
+            error: { message: 'Tasks submitted for review are locked and cannot be edited.' },
+          });
+          return;
+        }
+      }
+
       const isProvider = task.creatorId === user.userId;
       const isAdmin = isProvider;
       const isAssignee = task.assigneeId === user.userId;
@@ -582,10 +595,10 @@ export class TaskController {
         return;
       }
 
-      if (item.task.status === TaskStatus.COMPLETED) {
+      if (item.task.status === TaskStatus.COMPLETED || item.task.status === TaskStatus.IN_REVIEW) {
         res.status(400).json({
           success: false,
-          error: { message: 'Completed tasks are locked and checklist items cannot be edited.' },
+          error: { message: 'Tasks in review or completed are locked and checklist items cannot be edited.' },
         });
         return;
       }
@@ -651,6 +664,13 @@ export class TaskController {
         res.status(400).json({
           success: false,
           error: { message: 'Task must be started before checklist items can be edited.' },
+        });
+        return;
+      }
+      if (task.status === TaskStatus.IN_REVIEW) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Tasks in review are locked and checklist items cannot be edited.' },
         });
         return;
       }
@@ -939,10 +959,10 @@ export class TaskController {
         return;
       }
 
-      if (task.status === 'COMPLETED' || task.status === 'CANCELLED') {
+      if (task.status === 'COMPLETED' || task.status === 'CANCELLED' || task.status === 'IN_REVIEW') {
         res.status(400).json({
           success: false,
-          error: { message: 'Completed or cancelled tasks cannot be forwarded to others.' },
+          error: { message: 'Tasks in review, completed, or cancelled cannot be forwarded to others.' },
         });
         return;
       }
@@ -1157,6 +1177,97 @@ export class TaskController {
       res.json({
         success: true,
         data: { message: `Task "${task.title}" deleted successfully.` },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Task Assignor: Reassign task from IN_REVIEW back one step to IN_PROGRESS
+  static async reassignTask(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const user = req.user!;
+
+      const task = await prisma.task.findUnique({
+        where: { id },
+        include: {
+          assignee: { select: { id: true, fullName: true } },
+        },
+      });
+
+      if (!task) {
+        res.status(404).json({ success: false, error: { message: 'Task not found' } });
+        return;
+      }
+
+      if (task.creatorId !== user.userId && !user.isSuperAdmin) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Only the task assignor can reassign this task.' },
+        });
+        return;
+      }
+
+      if (task.status !== TaskStatus.IN_REVIEW) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Only tasks currently in review can be reassigned back to progress.' },
+        });
+        return;
+      }
+
+      const updatedTask = await prisma.task.update({
+        where: { id },
+        data: {
+          status: TaskStatus.IN_PROGRESS,
+        },
+        include: {
+          project: { select: { id: true, name: true } },
+          assignee: { select: { id: true, fullName: true, avatarUrl: true } },
+          creator: { select: { id: true, fullName: true } },
+        },
+      });
+
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          actorId: user.userId,
+          action: 'TASK_REASSIGNED',
+          details: { fromStatus: TaskStatus.IN_REVIEW, toStatus: TaskStatus.IN_PROGRESS },
+        },
+      });
+
+      if (task.assigneeId && task.assigneeId !== user.userId) {
+        NotificationService.create({
+          userId: task.assigneeId,
+          actorId: user.userId,
+          title: 'Task Reassigned to In Progress',
+          message: `${user.fullName} reassigned "${task.title}" back to In Progress for further updates.`,
+          type: NotificationType.TASK_REASSIGNED,
+          link: `/tasks/${id}`,
+        }).catch(() => {});
+      }
+
+      await AuditService.log({
+        actorId: user.userId,
+        action: 'TASK_REASSIGNED',
+        entityType: 'TASK',
+        entityId: id,
+        metadata: { title: task.title },
+        req,
+      });
+
+      const effectiveCompanyId = user.isSuperAdmin
+        ? null
+        : user.role === 'ADMIN'
+        ? user.userId
+        : user.adminId || null;
+      SocketService.notifyCompany(effectiveCompanyId, 'task:updated', updatedTask);
+
+      res.json({
+        success: true,
+        data: { task: updatedTask },
       });
     } catch (error) {
       next(error);

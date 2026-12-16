@@ -4,6 +4,7 @@ import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { LeaveStatus, Role, NotificationType } from '@prisma/client';
+import { hasUserPermission } from '../middlewares/role.middleware';
 import { ensureHolidaysSchema } from '../database/ensureHolidaysSchema';
 
 function toUtcIsoDate(d: Date): string {
@@ -167,11 +168,13 @@ export class LeaveController {
       const andConditions: any[] = [];
 
       // Access control
+      const canApproveLeaves = hasUserPermission(user, 'approve_leaves');
+      const companyAdminId = user.role === Role.ADMIN ? user.userId : (user.adminId || user.userId);
       if (!user.isSuperAdmin) {
-        if (user.role === Role.ADMIN && !myOnly) {
+        if (canApproveLeaves && !myOnly) {
           andConditions.push({
             OR: [
-              { user: { adminId: user.userId } },
+              { user: { adminId: companyAdminId } },
               { userId: user.userId },
             ],
           });
@@ -220,8 +223,8 @@ export class LeaveController {
       const id = req.params.id as string;
       const user = req.user!;
 
-      if (user.role !== Role.ADMIN && !user.isSuperAdmin) {
-        res.status(403).json({ success: false, error: { message: 'Only administrators can approve leave requests.' } });
+      if (!hasUserPermission(user, 'approve_leaves')) {
+        res.status(403).json({ success: false, error: { message: 'Only administrators or authorized users can approve leave requests.' } });
         return;
       }
 
@@ -308,8 +311,8 @@ export class LeaveController {
       const user = req.user!;
       const { rejectionReason } = req.body;
 
-      if (user.role !== Role.ADMIN && !user.isSuperAdmin) {
-        res.status(403).json({ success: false, error: { message: 'Only administrators can reject leave requests.' } });
+      if (!hasUserPermission(user, 'approve_leaves')) {
+        res.status(403).json({ success: false, error: { message: 'Only administrators or authorized users can reject leave requests.' } });
         return;
       }
 

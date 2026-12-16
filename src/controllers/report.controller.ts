@@ -561,6 +561,11 @@ export class ReportController {
     try {
       const user = req.user!;
       const userId = req.params.userId as string;
+      const rawDate = req.query.date as string | undefined;
+      const selectedDate =
+        rawDate && rawDate !== 'undefined' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate.trim())
+          ? rawDate.trim()
+          : '';
 
       const targetUser = await prisma.user.findUnique({
         where: { id: userId },
@@ -674,12 +679,58 @@ export class ReportController {
 
       const creatorIds = Array.from(new Set(rawTasks.map((t) => t.creatorId).filter(Boolean)));
       const creatorSupMap = await getUserSupervisorMap(creatorIds);
-      const tasks = rawTasks.map((t) => ({
+      const allTasks = rawTasks.map((t) => ({
         ...t,
         creator: t.creator
           ? { ...t.creator, isSupervisor: creatorSupMap.get(t.creator.id) ?? false }
           : null,
       }));
+
+      // Collect unique available dates (YYYY-MM-DD) for the Date dropdown filter
+      const toDateKey = (val: Date | string | null | undefined): string | null => {
+        if (!val) return null;
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return null;
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+      };
+
+      const availableDatesSet = new Set<string>();
+      for (const t of allTasks) {
+        const cKey = toDateKey(t.createdAt);
+        const dKey = toDateKey(t.dueDate);
+        const doneKey = toDateKey(t.completedAt);
+        if (cKey) availableDatesSet.add(cKey);
+        if (dKey) availableDatesSet.add(dKey);
+        if (doneKey) availableDatesSet.add(doneKey);
+      }
+      const availableDates = Array.from(availableDatesSet).sort((a, b) => b.localeCompare(a));
+
+      const tasks = selectedDate
+        ? allTasks.filter(
+            (t) =>
+              toDateKey(t.createdAt) === selectedDate ||
+              toDateKey(t.dueDate) === selectedDate ||
+              toDateKey(t.completedAt) === selectedDate
+          )
+        : allTasks;
+
+      const filteredReports = selectedDate
+        ? reports.filter((r) => toDateKey(r.createdAt) === selectedDate)
+        : reports;
+
+      const taskIdsForReassign = tasks.map((t) => t.id);
+      const reassignedTasks =
+        taskIdsForReassign.length > 0
+          ? await prisma.taskActivity.count({
+              where: {
+                action: 'TASK_REASSIGNED',
+                taskId: { in: taskIdsForReassign },
+              },
+            })
+          : 0;
 
       // Fetch all reports across every task this user is assigned to or contributed to (visible to both Admin & Supervisor; review button stays restricted to task assignor)
       const relatedTaskIds = Array.from(
@@ -837,15 +888,17 @@ export class ReportController {
             dueTasks,
             dueTodayTasks,
             overdueTasks,
+            reassignedTasks,
             completionRate,
             onTimeRate,
-            totalReports: reports.length,
+            totalReports: filteredReports.length,
           },
+          availableDates,
           statusDistribution,
           priorityDistribution,
           monthlyTrend,
           tasks,
-          reports,
+          reports: filteredReports,
           allTaskReports,
         },
       });

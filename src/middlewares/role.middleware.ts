@@ -83,3 +83,53 @@ export function requireSuperAdmin(req: Request, res: Response, next: NextFunctio
 
   next();
 }
+
+export function hasUserPermission(user: Express.Request['user'], permission: string): boolean {
+  if (!user) return false;
+  if (user.role === Role.ADMIN || user.isSuperAdmin) return true;
+  return Array.isArray(user.permissions) && user.permissions.includes(permission);
+}
+
+export function requireAdminOrPermission(permission: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        error: { message: 'Authentication required' },
+      });
+      return;
+    }
+
+    if (hasUserPermission(req.user, permission)) {
+      next();
+      return;
+    }
+
+    res.status(403).json({
+      success: false,
+      error: { message: 'Access denied. Administrator privileges or specific feature access required.' },
+    });
+  };
+}
+
+export function requireAdminOrSupervisorOrPermission(permission: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        error: { message: 'Authentication required' },
+      });
+      return;
+    }
+
+    if (req.user.role === Role.ADMIN || req.user.isSupervisor || hasUserPermission(req.user, permission)) {
+      next();
+      return;
+    }
+
+    res.status(403).json({
+      success: false,
+      error: { message: 'Access denied. Insufficient privileges.' },
+    });
+  };
+}

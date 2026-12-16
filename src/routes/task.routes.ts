@@ -42,6 +42,7 @@ router.post('/', validateRequest({ body: createTaskSchema }), TaskController.cre
 router.put('/:id', validateRequest({ body: updateTaskSchema }), TaskController.updateTask);
 router.post('/:id/start', TaskController.startTask);
 router.post('/:id/undo-start', TaskController.undoStartTask);
+router.post('/:id/reassign', TaskController.reassignTask);
 router.post('/:id/forward', validateRequest({ body: forwardTaskSchema }), TaskController.forwardTask);
 router.patch('/checklists/:itemId', TaskController.toggleChecklistItem);
 router.patch('/:id/checklists/toggle-all', TaskController.toggleAllChecklistItems);

@@ -11,6 +11,7 @@ export interface TokenPayload {
   fullName: string;
   isSuperAdmin?: boolean;
   isSupervisor?: boolean;
+  permissions?: string[];
   department?: string | null;
   adminId?: string | null;
 }

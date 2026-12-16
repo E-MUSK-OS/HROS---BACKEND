@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { AttendanceImportController } from '../controllers/attendanceImport.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
+import { requireAdminOrPermission } from '../middlewares/role.middleware';
 
 const router = Router();
 
@@ -21,10 +21,10 @@ const uploadExcel = multer({
 
 router.use(requireAuth);
 
-router.post('/preview', requireAdmin, uploadExcel.single('file'), AttendanceImportController.previewImport);
-router.post('/commit', requireAdmin, uploadExcel.single('file'), AttendanceImportController.commitImport);
-router.delete('/period', requireAdmin, AttendanceImportController.removeImportedPeriod);
-router.get('/batches', requireAdmin, AttendanceImportController.listBatches);
+router.post('/preview', requireAdminOrPermission('manage_salary'), uploadExcel.single('file'), AttendanceImportController.previewImport);
+router.post('/commit', requireAdminOrPermission('manage_salary'), uploadExcel.single('file'), AttendanceImportController.commitImport);
+router.delete('/period', requireAdminOrPermission('manage_salary'), AttendanceImportController.removeImportedPeriod);
+router.get('/batches', requireAdminOrPermission('manage_salary'), AttendanceImportController.listBatches);
 router.get('/records', AttendanceImportController.listRecords);
 
 export default router;

@@ -1,11 +1,25 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { UserController } from '../controllers/user.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
+import { requireAdmin, requireAdminOrPermission } from '../middlewares/role.middleware';
 import { validateRequest } from '../middlewares/validation.middleware';
 import { z } from 'zod';
 
 const router = Router();
+
+const uploadTeamExcel = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const name = file.originalname.toLowerCase();
+    if (name.endsWith('.xls') || name.endsWith('.xlsx')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only Excel (.xls and .xlsx) files are allowed.'));
+    }
+  },
+});
 
 const updateProfileSchema = z.object({
   fullName: z.string().min(2).optional(),
@@ -40,11 +54,20 @@ const updateMemberSchema = z.object({
 
 router.use(requireAuth);
 
-router.get('/', requireAdmin, UserController.listMembers);
+router.get('/', requireAdminOrPermission('manage_team'), UserController.listMembers);
+router.post('/export-excel', requireAdminOrPermission('manage_team'), UserController.exportMembersExcel);
+router.post(
+  '/bulk-import',
+  requireAdminOrPermission('manage_team'),
+  uploadTeamExcel.single('file'),
+  UserController.importMembersExcel
+);
 router.get('/select', UserController.listActiveMembersForSelect);
 router.put('/profile', validateRequest({ body: updateProfileSchema }), UserController.updateOwnProfile);
+router.get('/:id/permissions', requireAdmin, UserController.getMemberPermissions);
+router.put('/:id/permissions', requireAdmin, UserController.updateMemberPermissions);
 router.get('/:id', UserController.getMember);
-router.patch('/:id', requireAdmin, validateRequest({ body: updateMemberSchema }), UserController.updateMember);
+router.patch('/:id', requireAdminOrPermission('manage_team'), validateRequest({ body: updateMemberSchema }), UserController.updateMember);
 router.patch('/:id/status', requireAdmin, validateRequest({ body: updateStatusSchema }), UserController.updateMemberStatus);
 router.delete('/:id', requireAdmin, UserController.deleteMember);
 

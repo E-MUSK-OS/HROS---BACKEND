@@ -161,11 +161,19 @@ export class SocketService {
           });
 
           if (updated.count > 0) {
-            socket.to(`conversation:${conversationId}`).emit('messages_seen', {
+            const seenPayload = {
               conversationId,
               readerId: user.userId,
               seenAt: new Date(),
+            };
+            socket.to(`conversation:${conversationId}`).emit('messages_seen', seenPayload);
+            const otherMembers = await prisma.conversationMembership.findMany({
+              where: { conversationId, userId: { not: user.userId } },
+              select: { userId: true },
             });
+            for (const m of otherMembers) {
+              this.notifyUser(m.userId, 'messages_seen', seenPayload);
+            }
           }
 
           // Automatically delete CHAT_MESSAGE notifications for this conversation since it was seen

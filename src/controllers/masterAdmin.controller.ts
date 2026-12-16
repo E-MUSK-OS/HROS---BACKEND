@@ -22,7 +22,7 @@ export class MasterAdminController {
         completedTasks,
         recentActivities,
       ] = await Promise.all([
-        prisma.user.count({ where: { role: Role.ADMIN, isApproved: true } }),
+        prisma.user.count({ where: { role: Role.ADMIN, isApproved: true, isSuperAdmin: false, isDeleted: false } }),
         prisma.user.count({ where: { role: Role.USER, isApproved: true } }),
         prisma.user.count({ where: { isApproved: false } }),
         prisma.project.count(),
@@ -53,6 +53,27 @@ export class MasterAdminController {
         },
       });
 
+      const adminCompanyCounts = await Promise.all(
+        admins.map(async (a) => {
+          const managed = await prisma.user.findMany({
+            where: { adminId: a.id, isDeleted: false },
+            select: { id: true },
+          });
+          const companyUserIds = [a.id, ...managed.map((u) => u.id)];
+          const projectCount = await prisma.project.count({
+            where: {
+              OR: [
+                { creatorId: { in: companyUserIds } },
+                { ownerId: { in: companyUserIds } },
+                { members: { some: { userId: { in: companyUserIds } } } },
+              ],
+            },
+          });
+          return [a.id, projectCount] as const;
+        })
+      );
+      const adminProjectCountMap = new Map(adminCompanyCounts);
+
       res.json({
         success: true,
         data: {
@@ -68,7 +89,7 @@ export class MasterAdminController {
             email: a.email,
             isSuperAdmin: !!a.isSuperAdmin,
             userCount: a._count.managedUsers,
-            projectCount: a._count.createdProjects,
+            projectCount: adminProjectCountMap.get(a.id) ?? a._count.createdProjects,
             taskCount: a._count.createdTasks,
           })),
           recentActivities,
@@ -140,11 +161,28 @@ export class MasterAdminController {
         }),
       ]);
 
+      const adminProjectCounts = await Promise.all(
+        admins.map(async (admin) => {
+          const companyUserIds = [admin.id, ...admin.managedUsers.map((u) => u.id)];
+          const count = await prisma.project.count({
+            where: {
+              OR: [
+                { creatorId: { in: companyUserIds } },
+                { ownerId: { in: companyUserIds } },
+                { members: { some: { userId: { in: companyUserIds } } } },
+              ],
+            },
+          });
+          return [admin.id, count] as const;
+        })
+      );
+      const projectCountMap = new Map(adminProjectCounts);
+
       const formatted = admins.map((admin) => ({
         ...admin,
         isSuperAdmin: !!admin.isSuperAdmin,
         managedUsersCount: admin.managedUsers.length,
-        createdProjectsCount: admin._count.createdProjects,
+        createdProjectsCount: projectCountMap.get(admin.id) ?? admin._count.createdProjects,
         createdTasksCount: admin._count.createdTasks,
       }));
 
@@ -218,8 +256,8 @@ export class MasterAdminController {
       const projects = await prisma.project.findMany({
         where: {
           OR: [
-            { creatorId: id },
-            { ownerId: id },
+            { creatorId: { in: companyUserIds } },
+            { ownerId: { in: companyUserIds } },
             { members: { some: { userId: { in: companyUserIds } } } },
           ],
         },

@@ -7,6 +7,25 @@ import { invalidateUserAuthCache } from '../middlewares/auth.middleware';
 import { AccountStatus, Role, ConversationType } from '@prisma/client';
 import { TokenPayload } from '../services/auth.service';
 import { ensureAttendanceSchema, normalizeDeviceEmployeeId } from '../database/ensureAttendanceSchema';
+import { parseAndValidateExcelSheet, buildExcelBuffer } from '../utils/excel';
+import {
+  PERMISSION_CATALOG,
+  VALID_PERMISSION_KEYS,
+  getUserPermissionsMap,
+  setUserPermissions,
+} from '../database/ensurePermissionsSchema';
+import { NotificationService } from '../services/notification.service';
+import { SocketService } from '../services/socket.service';
+import { NotificationType } from '@prisma/client';
+
+const TEAM_EDIT_EXCEL_HEADERS = [
+  'System Role',
+  'Department',
+  'Job Title / Designation',
+  'Employee ID (Punching Machine)',
+  'Basic Salary (Monthly)',
+  'Hours / Day',
+] as const;
 
 export interface AuthenticatedRequest extends Request {
   user?: TokenPayload;
@@ -120,12 +139,16 @@ export class UserController {
             )
           : [];
       const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
-      const supervisorMap = await getUserSupervisorMap(memberIds);
+      const [supervisorMap, permissionsMap] = await Promise.all([
+        getUserSupervisorMap(memberIds),
+        getUserPermissionsMap(memberIds),
+      ]);
       const enrichedMembers = members.map((m) => {
         const s = salaryMap.get(m.id);
         return {
           ...m,
           isSupervisor: supervisorMap.get(m.id) ?? false,
+          permissions: permissionsMap.get(m.id) ?? [],
           basicSalary: s ? Number(s.basicSalary) || 0 : 0,
           dailyHours: s ? Number(s.dailyHours) || 8 : 8,
           deviceEmployeeId: s?.deviceEmployeeId ?? null,
@@ -979,6 +1002,506 @@ export class UserController {
       res.json({
         success: true,
         data: { users: enrichedUsers },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Export selected team members' edit details to Excel (.xlsx)
+  static async exportMembersExcel(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      await ensureUserSalaryColumns();
+      await ensureAttendanceSchema();
+      const operator = req.user!;
+      const userIds: string[] = Array.isArray(req.body?.userIds)
+        ? req.body.userIds.map((id: any) => String(id).trim()).filter(Boolean)
+        : [];
+
+      if (userIds.length === 0) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Please select at least one team member to download.' },
+        });
+        return;
+      }
+
+      const whereClause: any = {
+        id: { in: userIds },
+        isDeleted: false,
+        isSuperAdmin: false,
+      };
+      if (!operator.isSuperAdmin) {
+        whereClause.adminId = operator.userId;
+      }
+
+      const members = await prisma.user.findMany({
+        where: whereClause,
+        select: {
+          id: true,
+          email: true,
+          userCode: true,
+          role: true,
+          department: true,
+          jobTitle: true,
+        },
+        orderBy: { userCode: 'asc' },
+      });
+
+      if (members.length === 0) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'No eligible team members found for export.' },
+        });
+        return;
+      }
+
+      const memberIds = members.map((m) => m.id);
+      const [supMap, extraRows] = await Promise.all([
+        getUserSupervisorMap(memberIds),
+        prisma.$queryRawUnsafe<
+          Array<{ id: string; basicSalary: number; dailyHours: number; deviceEmployeeId: string | null }>
+        >(
+          `SELECT "id", COALESCE("basicSalary", 0) AS "basicSalary", COALESCE("dailyHours", 8) AS "dailyHours", "deviceEmployeeId"
+           FROM "User" WHERE "id" = ANY($1::text[])`,
+          memberIds
+        ),
+      ]);
+      const extraMap = new Map(extraRows.map((r) => [r.id, r]));
+
+      const exportRows = members.map((m) => {
+        const isSup = supMap.get(m.id) ?? false;
+        const extra = extraMap.get(m.id);
+        const systemRole = m.role === Role.ADMIN ? 'ADMIN' : isSup ? 'SUPERVISOR' : 'USER';
+        return {
+          'System Role': systemRole,
+          Department: m.department || '',
+          'Job Title / Designation': m.jobTitle || '',
+          'Employee ID (Punching Machine)': extra?.deviceEmployeeId || '',
+          'Basic Salary (Monthly)': Number(extra?.basicSalary ?? 0),
+          'Hours / Day': Number(extra?.dailyHours ?? 8),
+        };
+      });
+
+      const buffer = buildExcelBuffer('Team Members', TEAM_EDIT_EXCEL_HEADERS, exportRows);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="team-members-edit.xlsx"');
+      res.send(buffer);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Bulk import & update team members' edit details from Excel (.xls / .xlsx)
+  static async importMembersExcel(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      await ensureUserSalaryColumns();
+      await ensureAttendanceSchema();
+      const operator = req.user!;
+
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Please select an Excel (.xls or .xlsx) file to upload.' },
+        });
+        return;
+      }
+
+      let parsed;
+      try {
+        parsed = parseAndValidateExcelSheet(req.file.buffer, TEAM_EDIT_EXCEL_HEADERS);
+      } catch (err: any) {
+        res.status(400).json({
+          success: false,
+          error: { message: err.message || 'Invalid Excel sheet format.' },
+        });
+        return;
+      }
+
+      // Load all editable members in this admin's workspace
+      const workspaceMembers = await prisma.user.findMany({
+        where: {
+          isDeleted: false,
+          isSuperAdmin: false,
+          ...(operator.isSuperAdmin ? {} : { adminId: operator.userId }),
+        },
+        select: {
+          id: true,
+          email: true,
+          userCode: true,
+          fullName: true,
+          role: true,
+        },
+        orderBy: { userCode: 'asc' },
+      });
+
+      const deviceIdRows =
+        workspaceMembers.length > 0
+          ? await prisma.$queryRawUnsafe<Array<{ id: string; deviceEmployeeId: string | null }>>(
+              `SELECT "id", "deviceEmployeeId" FROM "User" WHERE "id" = ANY($1::text[])`,
+              workspaceMembers.map((m) => m.id)
+            )
+          : [];
+      const memberById = new Map(workspaceMembers.map((m) => [m.id, m]));
+      const memberByDeviceId = new Map<string, (typeof workspaceMembers)[0]>();
+      for (const r of deviceIdRows) {
+        const norm = normalizeDeviceEmployeeId(r.deviceEmployeeId);
+        const m = memberById.get(r.id);
+        if (norm && m) memberByDeviceId.set(norm, m);
+      }
+
+      // Optional selected userIds passed from frontend (in export order) as fallback when Employee ID is blank/changed
+      let selectedUserIds: string[] = [];
+      if (typeof req.body?.userIds === 'string' && req.body.userIds.trim()) {
+        try {
+          const parsedIds = JSON.parse(req.body.userIds);
+          if (Array.isArray(parsedIds)) {
+            selectedUserIds = parsedIds.map((x: any) => String(x).trim()).filter(Boolean);
+          }
+        } catch {
+          // ignore malformed userIds
+        }
+      }
+
+      const rowErrors: string[] = [];
+      const seenUserIds = new Set<string>();
+      const seenDeviceIds = new Map<string, number>();
+      const updates: Array<{
+        userId: string;
+        fullName: string;
+        role: Role;
+        isSupervisor: boolean;
+        department: string | null;
+        jobTitle: string | null;
+        basicSalary: number;
+        dailyHours: number;
+        deviceEmployeeId: string | null;
+      }> = [];
+
+      for (let idx = 0; idx < parsed.rows.length; idx++) {
+        const { rowNumber, values } = parsed.rows[idx];
+        const normalizedDeviceId = normalizeDeviceEmployeeId(values['Employee ID (Punching Machine)'] || '');
+        if (normalizedDeviceId && normalizedDeviceId.length > 50) {
+          rowErrors.push(`Row ${rowNumber}: Employee ID (Punching Machine) cannot exceed 50 characters.`);
+          continue;
+        }
+        if (normalizedDeviceId) {
+          const prevRow = seenDeviceIds.get(normalizedDeviceId);
+          if (prevRow !== undefined) {
+            rowErrors.push(
+              `Row ${rowNumber}: Duplicate Employee ID (Punching Machine) "${normalizedDeviceId}" (also on Row ${prevRow}).`
+            );
+            continue;
+          }
+          seenDeviceIds.set(normalizedDeviceId, rowNumber);
+        }
+
+        let targetMember = normalizedDeviceId ? memberByDeviceId.get(normalizedDeviceId) : undefined;
+        if (!targetMember && selectedUserIds.length === parsed.rows.length) {
+          targetMember = memberById.get(selectedUserIds[idx]);
+        }
+
+        if (!targetMember) {
+          rowErrors.push(
+            `Row ${rowNumber}: Could not match team member. Ensure "Employee ID (Punching Machine)" matches an existing member or select the same rows before uploading.`
+          );
+          continue;
+        }
+        if (targetMember.id === operator.userId) {
+          rowErrors.push(`Row ${rowNumber}: You cannot bulk-edit your own admin account.`);
+          continue;
+        }
+        if (seenUserIds.has(targetMember.id)) {
+          rowErrors.push(`Row ${rowNumber}: Duplicate member "${targetMember.fullName}" in sheet.`);
+          continue;
+        }
+        seenUserIds.add(targetMember.id);
+
+        const rawRole = (values['System Role'] || '').trim().toUpperCase();
+        if (!['USER', 'SUPERVISOR', 'ADMIN'].includes(rawRole)) {
+          rowErrors.push(
+            `Row ${rowNumber}: System Role must be USER, SUPERVISOR, or ADMIN (found "${values['System Role'] || ''}").`
+          );
+          continue;
+        }
+
+        const rawSalary = (values['Basic Salary (Monthly)'] || '').trim();
+        const basicSalary = rawSalary === '' ? 0 : Number(rawSalary);
+        if (isNaN(basicSalary) || basicSalary < 0) {
+          rowErrors.push(`Row ${rowNumber}: Basic Salary (Monthly) must be a non-negative number.`);
+          continue;
+        }
+
+        const rawHours = (values['Hours / Day'] || '').trim();
+        const dailyHours = rawHours === '' ? 8 : Number(rawHours);
+        if (isNaN(dailyHours) || dailyHours < 0.5 || dailyHours > 24) {
+          rowErrors.push(`Row ${rowNumber}: Hours / Day must be between 0.5 and 24.`);
+          continue;
+        }
+
+        updates.push({
+          userId: targetMember.id,
+          fullName: targetMember.fullName,
+          role: rawRole === 'ADMIN' ? Role.ADMIN : Role.USER,
+          isSupervisor: rawRole === 'SUPERVISOR',
+          department: (values['Department'] || '').trim() || null,
+          jobTitle: (values['Job Title / Designation'] || '').trim() || null,
+          basicSalary,
+          dailyHours,
+          deviceEmployeeId: normalizedDeviceId || null,
+        });
+      }
+
+      if (rowErrors.length > 0) {
+        res.status(400).json({
+          success: false,
+          error: { message: rowErrors.slice(0, 5).join(' ') },
+        });
+        return;
+      }
+
+      // Check Device Emp ID conflicts against non-updated users in the same company
+      const workspaceAdminId = operator.userId;
+      for (const upd of updates) {
+        if (upd.deviceEmployeeId) {
+          const conflict = await prisma.$queryRawUnsafe<Array<{ id: string; fullName: string }>>(
+            `SELECT "id", "fullName" FROM "User"
+             WHERE COALESCE("adminId", "id") = $1
+               AND "deviceEmployeeId" = $2
+               AND "id" != ALL($3::text[])
+               AND "isDeleted" = false
+             LIMIT 1`,
+            workspaceAdminId,
+            upd.deviceEmployeeId,
+            updates.map((u) => u.userId)
+          );
+          if (conflict.length > 0) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: `Device Emp ID "${upd.deviceEmployeeId}" is already assigned to ${conflict[0].fullName}.`,
+              },
+            });
+            return;
+          }
+        }
+      }
+
+      for (const upd of updates) {
+        await prisma.user.update({
+          where: { id: upd.userId },
+          data: {
+            role: upd.role,
+            department: upd.department,
+            jobTitle: upd.jobTitle,
+          },
+        });
+        await setUserSupervisor(upd.userId, upd.isSupervisor);
+        await prisma.$executeRawUnsafe(
+          `UPDATE "User"
+           SET "basicSalary" = $1, "dailyHours" = $2, "deviceEmployeeId" = $3, "updatedAt" = NOW()
+           WHERE "id" = $4`,
+          upd.basicSalary,
+          upd.dailyHours,
+          upd.deviceEmployeeId,
+          upd.userId
+        );
+        invalidateUserAuthCache(upd.userId);
+      }
+
+      await AuditService.log({
+        actorId: operator.userId,
+        action: 'MEMBERS_BULK_UPDATED',
+        entityType: 'USER',
+        entityId: operator.userId,
+        metadata: { count: updates.length },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: { updatedCount: updates.length },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Get a team member's granted permissions & available permission catalog
+  static async getMemberPermissions(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+
+      const member = await prisma.user.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          userCode: true,
+          role: true,
+          status: true,
+          department: true,
+          jobTitle: true,
+          avatarUrl: true,
+          adminId: true,
+          isSuperAdmin: true,
+          isDeleted: true,
+        },
+      });
+
+      if (!member || member.isDeleted || member.isSuperAdmin) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Team member not found' },
+        });
+        return;
+      }
+
+      if (!operator.isSuperAdmin && member.adminId !== operator.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. This user is not under your administration.' },
+        });
+        return;
+      }
+
+      const [supMap, permMap] = await Promise.all([
+        getUserSupervisorMap([member.id]),
+        getUserPermissionsMap([member.id]),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          member: {
+            ...member,
+            isSupervisor: supMap.get(member.id) ?? false,
+            permissions: permMap.get(member.id) ?? [],
+          },
+          catalog: PERMISSION_CATALOG,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Update a team member's granted permissions and notify them
+  static async updateMemberPermissions(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = req.params.id as string;
+      const operator = req.user!;
+      const rawPermissions: unknown = req.body?.permissions;
+
+      if (!Array.isArray(rawPermissions)) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'permissions must be an array of permission keys.' },
+        });
+        return;
+      }
+
+      const member = await prisma.user.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          userCode: true,
+          role: true,
+          adminId: true,
+          isSuperAdmin: true,
+          isDeleted: true,
+        },
+      });
+
+      if (!member || member.isDeleted || member.isSuperAdmin) {
+        res.status(404).json({
+          success: false,
+          error: { message: 'Team member not found' },
+        });
+        return;
+      }
+
+      if (!operator.isSuperAdmin && member.adminId !== operator.userId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Access denied. This user is not under your administration.' },
+        });
+        return;
+      }
+
+      const prevMap = await getUserPermissionsMap([member.id]);
+      const prevPerms = new Set(prevMap.get(member.id) ?? []);
+      const cleanPerms = Array.from(
+        new Set(
+          rawPermissions
+            .map((p) => String(p).trim())
+            .filter((p) => VALID_PERMISSION_KEYS.has(p))
+        )
+      );
+
+      const savedPerms = await setUserPermissions(member.id, cleanPerms);
+      invalidateUserAuthCache(member.id);
+
+      const newlyGranted = savedPerms.filter((p) => !prevPerms.has(p));
+      const revoked = Array.from(prevPerms).filter((p) => !savedPerms.includes(p));
+
+      const labelMap = new Map(PERMISSION_CATALOG.map((c) => [c.key, c.label]));
+      const grantedLabels = newlyGranted.map((k) => labelMap.get(k) || k);
+      const revokedLabels = revoked.map((k) => labelMap.get(k) || k);
+
+      if (newlyGranted.length > 0 || revoked.length > 0) {
+        const parts: string[] = [];
+        if (grantedLabels.length > 0) {
+          parts.push(`Granted access: ${grantedLabels.join(', ')}`);
+        }
+        if (revokedLabels.length > 0) {
+          parts.push(`Removed access: ${revokedLabels.join(', ')}`);
+        }
+        const message = `${operator.fullName} updated your workspace access. ${parts.join('. ')}.`;
+
+        NotificationService.create({
+          userId: member.id,
+          actorId: operator.userId,
+          title: 'Workspace Access Updated',
+          message,
+          type: NotificationType.SYSTEM_ALERT,
+          link: '/dashboard',
+        }).catch(() => {});
+
+        SocketService.notifyUser(member.id, 'permissions_updated', {
+          permissions: savedPerms,
+          granted: grantedLabels,
+          revoked: revokedLabels,
+        });
+      }
+
+      await AuditService.log({
+        actorId: operator.userId,
+        action: 'USER_PERMISSIONS_UPDATED',
+        entityType: 'USER',
+        entityId: member.id,
+        metadata: {
+          permissions: savedPerms,
+          newlyGranted,
+          revoked,
+        },
+        req,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          permissions: savedPerms,
+          newlyGranted: grantedLabels,
+          revoked: revokedLabels,
+        },
       });
     } catch (error) {
       next(error);

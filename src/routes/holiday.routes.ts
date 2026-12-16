@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { HolidayController } from '../controllers/holiday.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
-import { requireAdmin } from '../middlewares/role.middleware';
+import { requireAdminOrPermission } from '../middlewares/role.middleware';
 
 const router = Router();
 
@@ -11,8 +11,8 @@ router.use(requireAuth);
 router.get('/', HolidayController.listHolidays);
 
 // Admin only: create, edit, delete holidays
-router.post('/', requireAdmin, HolidayController.createHolidays);
-router.put('/:id', requireAdmin, HolidayController.updateHoliday);
-router.delete('/:id', requireAdmin, HolidayController.deleteHoliday);
+router.post('/', requireAdminOrPermission('manage_holidays'), HolidayController.createHolidays);
+router.put('/:id', requireAdminOrPermission('manage_holidays'), HolidayController.updateHoliday);
+router.delete('/:id', requireAdminOrPermission('manage_holidays'), HolidayController.deleteHoliday);
 
 export default router;

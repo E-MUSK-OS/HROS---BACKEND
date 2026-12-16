@@ -4,6 +4,7 @@ import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { NotificationService } from '../services/notification.service';
 import { AccountStatus, LeaveStatus, NotificationType, Role } from '@prisma/client';
+import { hasUserPermission } from '../middlewares/role.middleware';
 import {
   AttendanceDayInput,
   calculateMonthlySalaryWithHolidays,
@@ -105,7 +106,7 @@ export class SalaryController {
       const search = rawSearch && rawSearch !== 'undefined' ? rawSearch.trim() : '';
       const department = req.query.department as string | undefined;
 
-      const isAdminOrSuper = authUser.role === Role.ADMIN || Boolean(authUser.isSuperAdmin);
+      const isAdminOrSuper = hasUserPermission(authUser, 'manage_salary');
 
       // Month date boundaries for approved leave reference counts
       const monthStart = new Date(year, month - 1, 1, 0, 0, 0, 0);

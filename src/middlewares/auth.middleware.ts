@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { AuthService, TokenPayload } from '../services/auth.service';
 import { prisma } from '../database/prisma';
 import { getUserSupervisorMap } from '../database/ensureSupervisorSchema';
+import { getUserPermissionsMap } from '../database/ensurePermissionsSchema';
 
 declare global {
   namespace Express {
@@ -21,6 +22,7 @@ interface CachedUserSession {
     status: string;
     isSuperAdmin: boolean;
     isSupervisor: boolean;
+    permissions: string[];
     department?: string | null;
     adminId?: string | null;
   };
@@ -105,7 +107,10 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
         return;
       }
 
-      const supervisorMap = await getUserSupervisorMap([dbUser.id]);
+      const [supervisorMap, permissionsMap] = await Promise.all([
+        getUserSupervisorMap([dbUser.id]),
+        getUserPermissionsMap([dbUser.id]),
+      ]);
       user = {
         id: dbUser.id,
         email: dbUser.email,
@@ -114,6 +119,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
         status: dbUser.status,
         isSuperAdmin: !!dbUser.isSuperAdmin,
         isSupervisor: supervisorMap.get(dbUser.id) ?? false,
+        permissions: permissionsMap.get(dbUser.id) ?? [],
         department: dbUser.department,
         adminId: dbUser.adminId,
       };
@@ -131,6 +137,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       role: user.role,
       isSuperAdmin: !!user.isSuperAdmin,
       isSupervisor: !!user.isSupervisor,
+      permissions: user.permissions ?? [],
       department: user.department,
       adminId: user.adminId,
     };

@@ -295,11 +295,24 @@ export class AnalyticsController {
           },
         }),
         prisma.projectMembership.count({ where: { userId } }),
-        prisma.announcement.findMany({
-          where: { status: 'PUBLISHED' },
-          take: 3,
-          orderBy: { publishedAt: 'desc' },
-        }),
+        (async () => {
+          const userRec = await prisma.user.findUnique({
+            where: { id: userId },
+            select: { adminId: true },
+          });
+          if (!userRec?.adminId) return [];
+          return prisma.announcement.findMany({
+            where: {
+              status: 'PUBLISHED',
+              OR: [
+                { authorId: userRec.adminId },
+                { author: { adminId: userRec.adminId } },
+              ],
+            },
+            take: 3,
+            orderBy: { publishedAt: 'desc' },
+          });
+        })(),
         prisma.notification.count({ where: { userId, isRead: false } }),
         prisma.task.findMany({
           where: {

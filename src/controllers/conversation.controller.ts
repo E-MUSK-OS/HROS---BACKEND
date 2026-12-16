@@ -315,12 +315,22 @@ export class ConversationController {
           .catch(() => {}),
       ]);
 
+      // Fetch other members' lastReadAt to accurately flag messages as seen
+      const otherMembers = await prisma.conversationMembership.findMany({
+        where: { conversationId: id, userId: { not: userId } },
+        select: { userId: true, lastReadAt: true },
+      });
+
       if (updatedSeen.count > 0) {
-        SocketService.broadcastToConversation(id, 'messages_seen', {
+        const seenPayload = {
           conversationId: id,
           readerId: userId,
           seenAt: new Date(),
-        });
+        };
+        SocketService.broadcastToConversation(id, 'messages_seen', seenPayload);
+        for (const m of otherMembers) {
+          SocketService.notifyUser(m.userId, 'messages_seen', seenPayload);
+        }
       }
 
       // Recalculate unread notification count and broadcast
@@ -328,12 +338,6 @@ export class ConversationController {
         where: { userId, isRead: false },
       });
       SocketService.notifyUser(userId, 'unread_count', { unreadCount });
-
-      // Fetch other members' lastReadAt to accurately flag messages as seen
-      const otherMembers = await prisma.conversationMembership.findMany({
-        where: { conversationId: id, userId: { not: userId } },
-        select: { userId: true, lastReadAt: true },
-      });
 
       const formattedMessages = messages.reverse().map((m: any) => {
         let isSeen = m.isSeen;
@@ -450,11 +454,19 @@ export class ConversationController {
       });
 
       if (updatedSeen.count > 0) {
-        SocketService.broadcastToConversation(id, 'messages_seen', {
+        const seenPayload = {
           conversationId: id,
           readerId: userId,
           seenAt: new Date(),
+        };
+        SocketService.broadcastToConversation(id, 'messages_seen', seenPayload);
+        const otherMembers = await prisma.conversationMembership.findMany({
+          where: { conversationId: id, userId: { not: userId } },
+          select: { userId: true },
         });
+        for (const m of otherMembers) {
+          SocketService.notifyUser(m.userId, 'messages_seen', seenPayload);
+        }
       }
 
       // Automatically delete CHAT_MESSAGE notifications for this conversation since messages are seen

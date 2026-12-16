@@ -10,6 +10,16 @@ import { UserCodeService } from '../services/userCode.service';
 import { ensureAttendanceSchema, normalizeDeviceEmployeeId } from '../database/ensureAttendanceSchema';
 import { getInvitationSupervisorMap, setInvitationSupervisor, setUserSupervisor } from '../database/ensureSupervisorSchema';
 import { InvitationStatus, Role, AccountStatus, NotificationType } from '@prisma/client';
+import { parseAndValidateExcelSheet, buildExcelBuffer } from '../utils/excel';
+
+const INVITATION_EXCEL_HEADERS = [
+  'User Code',
+  'Employee Work Email',
+  'Department',
+  'Account Role',
+  'Job Title',
+  'Employee ID',
+] as const;
 
 export class InvitationController {
   // Helper: resolve the Company Admin ID for either an Admin or a Department Supervisor
@@ -853,6 +863,335 @@ export class InvitationController {
             jobTitle: newUser.jobTitle,
           },
           token: authToken,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin / Supervisor: Download sample Excel for bulk invitations
+  static async downloadSampleExcel(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const workspaceAdminId = InvitationController.resolveWorkspaceAdminId(req.user);
+      let sampleUserCode = 'EMP-002';
+      try {
+        if (workspaceAdminId) {
+          sampleUserCode = await UserCodeService.getNextUserCodeForAdmin(workspaceAdminId);
+        }
+      } catch {
+        // Fallback if prefix not set yet
+      }
+
+      const sampleRows = [
+        {
+          'User Code': sampleUserCode,
+          'Employee Work Email': 'member1@company.com',
+          Department: 'Software Developer',
+          'Account Role': 'USER',
+          'Job Title': 'Backend Developer',
+          'Employee ID': '101',
+        },
+      ];
+      const buffer = buildExcelBuffer('Invitations', INVITATION_EXCEL_HEADERS, sampleRows);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="invitation-sample.xlsx"');
+      res.send(buffer);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin / Supervisor: Bulk upload invitations from Excel (.xls / .xlsx)
+  static async bulkUploadInvitations(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      await ensureAttendanceSchema();
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({
+          success: false,
+          error: { message: 'Please select an Excel (.xls or .xlsx) file to upload.' },
+        });
+        return;
+      }
+
+      const operator = req.user!;
+      const isCallerSupervisor = operator.role !== Role.ADMIN && Boolean(operator.isSupervisor);
+      const workspaceAdminId = InvitationController.resolveWorkspaceAdminId(operator);
+
+      // Ensure company admin has configured their permanent Team User Code before inviting
+      const adminUser = await prisma.user.findUnique({
+        where: { id: operator.userId },
+        select: { userCodePrefix: true, userCode: true, role: true, isSuperAdmin: true, fullName: true },
+      });
+
+      if (adminUser?.role === Role.ADMIN && !adminUser.isSuperAdmin && (!adminUser.userCode || !adminUser.userCodePrefix)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: 'Please configure your permanent Team User Code prefix before uploading invitations.',
+          },
+        });
+        return;
+      }
+
+      let parsed;
+      try {
+        parsed = parseAndValidateExcelSheet(req.file.buffer, INVITATION_EXCEL_HEADERS);
+      } catch (err: any) {
+        res.status(400).json({
+          success: false,
+          error: { message: err.message || 'Invalid Excel sheet format.' },
+        });
+        return;
+      }
+
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      const seenEmails = new Set<string>();
+      const seenUserCodes = new Set<string>();
+      const seenDeviceIds = new Set<string>();
+      const rowErrors: string[] = [];
+      const validatedRows: Array<{
+        userCode: string | null;
+        email: string;
+        department: string;
+        isSupervisor: boolean;
+        jobTitle: string;
+        deviceEmployeeId: string | null;
+      }> = [];
+
+      for (const { rowNumber, values } of parsed.rows) {
+        const rawUserCode = (values['User Code'] || '').trim().toUpperCase();
+        const email = (values['Employee Work Email'] || '').toLowerCase().trim();
+        const department = isCallerSupervisor
+          ? (operator.department?.trim() || '')
+          : (values['Department'] || '').trim();
+        const rawRole = (values['Account Role'] || '').trim().toUpperCase();
+        const jobTitle = (values['Job Title'] || '').trim();
+        const normalizedDeviceId = normalizeDeviceEmployeeId(values['Employee ID'] || '') || null;
+
+        if (rawUserCode) {
+          if (seenUserCodes.has(rawUserCode)) {
+            rowErrors.push(`Row ${rowNumber}: Duplicate User Code "${rawUserCode}" in sheet.`);
+            continue;
+          }
+          seenUserCodes.add(rawUserCode);
+        }
+
+        if (!email || !emailRegex.test(email)) {
+          rowErrors.push(`Row ${rowNumber}: Invalid or missing Employee Work Email "${values['Employee Work Email'] || ''}".`);
+          continue;
+        }
+        if (seenEmails.has(email)) {
+          rowErrors.push(`Row ${rowNumber}: Duplicate Employee Work Email "${email}" in sheet.`);
+          continue;
+        }
+        seenEmails.add(email);
+
+        if (!department) {
+          rowErrors.push(`Row ${rowNumber}: Department is required.`);
+          continue;
+        }
+        if (!jobTitle) {
+          rowErrors.push(`Row ${rowNumber}: Job Title is required.`);
+          continue;
+        }
+
+        let isSupervisor = false;
+        if (rawRole !== '') {
+          if (rawRole === 'SUPERVISOR') {
+            isSupervisor = !isCallerSupervisor;
+          } else if (rawRole === 'USER') {
+            isSupervisor = false;
+          } else {
+            rowErrors.push(`Row ${rowNumber}: "Account Role" must be USER or SUPERVISOR (found "${values['Account Role']}").`);
+            continue;
+          }
+        }
+
+        if (normalizedDeviceId) {
+          if (normalizedDeviceId.length > 50) {
+            rowErrors.push(`Row ${rowNumber}: Employee ID cannot exceed 50 characters.`);
+            continue;
+          }
+          if (seenDeviceIds.has(normalizedDeviceId)) {
+            rowErrors.push(`Row ${rowNumber}: Duplicate Employee ID "${normalizedDeviceId}" in sheet.`);
+            continue;
+          }
+          seenDeviceIds.add(normalizedDeviceId);
+        }
+
+        validatedRows.push({
+          userCode: rawUserCode || null,
+          email,
+          department,
+          isSupervisor,
+          jobTitle,
+          deviceEmployeeId: normalizedDeviceId,
+        });
+      }
+
+      if (rowErrors.length > 0) {
+        res.status(400).json({
+          success: false,
+          error: { message: rowErrors.slice(0, 5).join(' ') },
+        });
+        return;
+      }
+
+      // Check database conflicts before creating any invitation
+      const allEmails = validatedRows.map((r) => r.email);
+      const [existingUsers, existingPendingInvites] = await Promise.all([
+        prisma.user.findMany({
+          where: { email: { in: allEmails, mode: 'insensitive' } },
+          select: { email: true },
+        }),
+        prisma.invitation.findMany({
+          where: {
+            email: { in: allEmails, mode: 'insensitive' },
+            status: InvitationStatus.PENDING,
+            expiresAt: { gt: new Date() },
+          },
+          select: { email: true },
+        }),
+      ]);
+
+      if (existingUsers.length > 0) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: `Account(s) already exist for: ${existingUsers.map((u) => u.email).join(', ')}.`,
+          },
+        });
+        return;
+      }
+
+      if (existingPendingInvites.length > 0) {
+        res.status(400).json({
+          success: false,
+          error: {
+            message: `Active pending invitation(s) already exist for: ${existingPendingInvites.map((i) => i.email).join(', ')}.`,
+          },
+        });
+        return;
+      }
+
+      // Check custom User Code availability
+      for (const row of validatedRows) {
+        if (row.userCode) {
+          const isAvailable = await UserCodeService.isCodeAvailable(row.userCode);
+          if (!isAvailable) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: `User Code "${row.userCode}" is already in use. Leave User Code blank to auto-assign or use a unique code.`,
+              },
+            });
+            return;
+          }
+        }
+        if (row.deviceEmployeeId) {
+          const existingUserWithDeviceId = await prisma.$queryRawUnsafe<Array<{ id: string; fullName: string }>>(
+            `SELECT "id", "fullName" FROM "User"
+             WHERE COALESCE("adminId", "id") = $1
+               AND "deviceEmployeeId" = $2
+               AND "isDeleted" = false
+             LIMIT 1`,
+            workspaceAdminId,
+            row.deviceEmployeeId
+          );
+          if (existingUserWithDeviceId.length > 0) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: `Employee ID "${row.deviceEmployeeId}" is already assigned to ${existingUserWithDeviceId[0].fullName} in your company.`,
+              },
+            });
+            return;
+          }
+
+          const existingInviteWithDeviceId = await prisma.$queryRawUnsafe<Array<{ id: string; email: string }>>(
+            `SELECT "id", "email" FROM "Invitation"
+             WHERE "invitedById" = $1
+               AND "deviceEmployeeId" = $2
+               AND "status" = 'PENDING'
+               AND "expiresAt" > NOW()
+             LIMIT 1`,
+            workspaceAdminId,
+            row.deviceEmployeeId
+          );
+          if (existingInviteWithDeviceId.length > 0) {
+            res.status(400).json({
+              success: false,
+              error: {
+                message: `Employee ID "${row.deviceEmployeeId}" is already reserved by a pending invitation for ${existingInviteWithDeviceId[0].email}.`,
+              },
+            });
+            return;
+          }
+        }
+      }
+
+      const createdInvitations: any[] = [];
+      for (const row of validatedRows) {
+        const rawToken = AuthService.generateSecureRandomToken();
+        const tokenHash = AuthService.hashToken(rawToken);
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+        const finalUserCode = row.userCode || (await UserCodeService.getNextUserCodeForAdmin(workspaceAdminId));
+
+        const invitation = await prisma.invitation.create({
+          data: {
+            email: row.email,
+            tokenHash,
+            role: Role.USER,
+            department: row.department,
+            jobTitle: row.jobTitle,
+            userCode: finalUserCode,
+            status: InvitationStatus.PENDING,
+            expiresAt,
+            invitedById: operator.userId,
+          },
+        });
+
+        await setInvitationSupervisor(invitation.id, row.isSupervisor);
+
+        if (row.deviceEmployeeId) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE "Invitation" SET "deviceEmployeeId" = $1, "updatedAt" = NOW() WHERE "id" = $2`,
+            row.deviceEmployeeId,
+            invitation.id
+          );
+        }
+
+        EmailService.sendWorkspaceInvitation({
+          to: row.email,
+          inviterName: operator.fullName || adminUser?.fullName || 'Admin',
+          token: rawToken,
+          department: row.department,
+          jobTitle: row.jobTitle,
+          userCode: finalUserCode,
+          expiresAt,
+        }).catch(() => {});
+
+        createdInvitations.push(invitation);
+      }
+
+      await AuditService.log({
+        actorId: operator.userId,
+        action: 'INVITATIONS_BULK_UPLOADED',
+        entityType: 'INVITATION',
+        entityId: operator.userId,
+        metadata: { count: createdInvitations.length },
+        req,
+      });
+
+      res.status(201).json({
+        success: true,
+        data: {
+          createdCount: createdInvitations.length,
+          invitations: createdInvitations,
         },
       });
     } catch (error) {
