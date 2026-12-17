@@ -338,6 +338,7 @@ export class ConversationController {
         where: { userId, isRead: false },
       });
       SocketService.notifyUser(userId, 'unread_count', { unreadCount });
+      SocketService.notifyUser(userId, 'chat_read', { conversationId: id, readerId: userId });
 
       const formattedMessages = messages.reverse().map((m: any) => {
         let isSeen = m.isSeen;
@@ -482,6 +483,7 @@ export class ConversationController {
         where: { userId, isRead: false },
       });
       SocketService.notifyUser(userId, 'unread_count', { unreadCount });
+      SocketService.notifyUser(userId, 'chat_read', { conversationId: id, readerId: userId });
 
       res.json({ success: true });
     } catch (error) {
