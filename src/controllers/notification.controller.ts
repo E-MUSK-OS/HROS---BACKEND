@@ -489,6 +489,23 @@ export class NotificationController {
         return;
       }
 
+      const origin = (req.headers.origin || '').replace(/\/$/, '');
+      const baseUa = userAgent || req.headers['user-agent'] || '';
+      const storedUa = origin ? `${baseUa} [origin=${origin}]`.trim() : baseUa || null;
+
+      // If subscribing from a live non-localhost origin, prune stale localhost subscriptions for this user
+      if (origin && !origin.includes('localhost') && !origin.includes('127.0.0.1')) {
+        await prisma.pushSubscription.deleteMany({
+          where: {
+            userId,
+            OR: [
+              { userAgent: { contains: '[origin=http://localhost' } },
+              { userAgent: { contains: '[origin=http://127.0.0.1' } },
+            ],
+          },
+        }).catch(() => {});
+      }
+
       await prisma.pushSubscription.upsert({
         where: { endpoint },
         create: {
@@ -496,14 +513,14 @@ export class NotificationController {
           endpoint,
           p256dh: keys.p256dh,
           auth: keys.auth,
-          userAgent: userAgent || req.headers['user-agent'] || null,
+          userAgent: storedUa,
           deviceType: deviceType || 'desktop',
         },
         update: {
           userId,
           p256dh: keys.p256dh,
           auth: keys.auth,
-          userAgent: userAgent || req.headers['user-agent'] || null,
+          userAgent: storedUa,
           deviceType: deviceType || 'desktop',
         },
       });
