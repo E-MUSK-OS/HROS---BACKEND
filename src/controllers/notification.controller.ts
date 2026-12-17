@@ -79,8 +79,12 @@ export class NotificationController {
       }
       announcementAnd.push({ reads: { none: { userId } } });
 
-      const [unreadNotifications, unreadAnnouncements, unreadChatsRaw, pendingApprovals] = await Promise.all([
-        prisma.notification.count({ where: unreadWhere }),
+      const [groupedNotifs, unreadAnnouncements, unreadChatsRaw, pendingApprovals] = await Promise.all([
+        prisma.notification.groupBy({
+          by: ['type'],
+          where: unreadWhere,
+          _count: { _all: true },
+        }),
         prisma.announcement.count({ where: { AND: announcementAnd } }),
         prisma.$queryRaw<Array<{ total: number }>>`
           SELECT COUNT(*)::int AS total
@@ -100,6 +104,32 @@ export class NotificationController {
           : Promise.resolve(0),
       ]);
 
+      const typeCounts = new Map<string, number>();
+      let unreadNotifications = 0;
+      for (const row of groupedNotifs) {
+        const count = row._count._all;
+        typeCounts.set(row.type, count);
+        unreadNotifications += count;
+      }
+
+      const sumTypes = (types: string[]) => types.reduce((acc, t) => acc + (typeCounts.get(t) || 0), 0);
+
+      const unreadTasks = sumTypes([
+        'TASK_ASSIGNED',
+        'TASK_REASSIGNED',
+        'DEADLINE_UPCOMING',
+        'TASK_OVERDUE',
+        'TASK_STATUS_CHANGED',
+      ]);
+      const unreadReports = sumTypes([
+        'REPORT_SUBMITTED',
+        'REPORT_APPROVED',
+        'REPORT_REJECTED',
+        'REPORT_CHANGES_REQUESTED',
+      ]);
+      const unreadLeaves = sumTypes(['LEAVE_REQUEST', 'LEAVE_APPROVED', 'LEAVE_REJECTED']);
+      const unreadCalendar = sumTypes(['CALENDAR_REMINDER', 'BIRTHDAY']);
+      const unreadTeam = sumTypes(['USER_REGISTRATION', 'USER_APPROVED']);
       const unreadChats = Number(unreadChatsRaw?.[0]?.total || 0);
 
       res.json({
@@ -108,6 +138,11 @@ export class NotificationController {
           unreadNotifications,
           unreadAnnouncements,
           unreadChats,
+          unreadTasks,
+          unreadReports,
+          unreadLeaves,
+          unreadCalendar,
+          unreadTeam,
           pendingApprovals,
         },
       });
@@ -251,27 +286,62 @@ export class NotificationController {
     }
   }
 
-  // Mark all notifications as read
+  // Mark all notifications (or a specific sidebar category) as read
   static async markAllAsRead(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const userId = req.user!.userId;
+      const category = typeof req.body?.category === 'string' ? req.body.category.toLowerCase().trim() : 'all';
+
+      const CATEGORY_TYPE_MAP: Record<string, NotificationType[]> = {
+        tasks: [
+          NotificationType.TASK_ASSIGNED,
+          NotificationType.TASK_REASSIGNED,
+          NotificationType.DEADLINE_UPCOMING,
+          NotificationType.TASK_OVERDUE,
+          NotificationType.TASK_STATUS_CHANGED,
+        ],
+        reports: [
+          NotificationType.REPORT_SUBMITTED,
+          NotificationType.REPORT_APPROVED,
+          NotificationType.REPORT_REJECTED,
+          NotificationType.REPORT_CHANGES_REQUESTED,
+        ],
+        leaves: [
+          NotificationType.LEAVE_REQUEST,
+          NotificationType.LEAVE_APPROVED,
+          NotificationType.LEAVE_REJECTED,
+        ],
+        calendar: [NotificationType.CALENDAR_REMINDER, NotificationType.BIRTHDAY],
+        announcements: [NotificationType.ANNOUNCEMENT],
+        team: [NotificationType.USER_REGISTRATION, NotificationType.USER_APPROVED],
+      };
+
+      const targetTypes = category !== 'all' ? CATEGORY_TYPE_MAP[category] : undefined;
 
       await prisma.notification.updateMany({
-        where: { userId, isRead: false },
+        where: {
+          userId,
+          isRead: false,
+          ...(targetTypes ? { type: { in: targetTypes } } : {}),
+        },
         data: {
           isRead: true,
           readAt: new Date(),
         },
       });
 
+      const unreadCount = await prisma.notification.count({
+        where: NotificationController.getUnreadWhere(userId, !!req.user!.isSuperAdmin),
+      });
+
       // Synchronize real-time unread count
-      SocketService.notifyUser(userId, 'unread_count', { unreadCount: 0 });
+      SocketService.notifyUser(userId, 'unread_count', { unreadCount });
 
       res.json({
         success: true,
         data: {
-          message: 'All notifications marked as read.',
-          unreadCount: 0,
+          message: targetTypes ? `Category "${category}" notifications marked as read.` : 'All notifications marked as read.',
+          unreadCount,
         },
       });
     } catch (error) {

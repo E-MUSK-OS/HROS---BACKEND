@@ -292,11 +292,14 @@ export class ReportController {
         return;
       }
 
-      // Task Provider check: only the task creator (Admin or Supervisor) can review reports for their task
-      if (!user.isSuperAdmin && report.task?.creatorId !== user.userId) {
+      // Task Provider or authorized reviewer check
+      const canReviewReports =
+        Boolean(user.permissions?.includes('review_reports')) &&
+        report.submitter?.adminId === (user.role === Role.ADMIN ? user.userId : user.adminId);
+      if (!user.isSuperAdmin && report.task?.creatorId !== user.userId && !canReviewReports) {
         res.status(403).json({
           success: false,
-          error: { message: 'Access denied. Only the task provider can review reports for this task.' },
+          error: { message: 'Access denied. Only the task provider or an authorized reviewer can review reports for this task.' },
         });
         return;
       }

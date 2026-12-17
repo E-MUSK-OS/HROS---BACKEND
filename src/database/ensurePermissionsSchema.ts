@@ -63,6 +63,24 @@ export const PERMISSION_CATALOG: readonly PermissionDefinition[] = [
     category: 'Communications',
   },
   {
+    key: 'create_group_chats',
+    label: 'Create & Manage Group Chats',
+    description: 'Create new team group channels and add members to group conversations.',
+    category: 'Communications',
+  },
+  {
+    key: 'view_user_chats',
+    label: 'Audit & View User Chats',
+    description: 'Inspect direct message conversations between workspace team members.',
+    category: 'Communications',
+  },
+  {
+    key: 'review_reports',
+    label: 'Review & Approve Team Reports',
+    description: 'Approve, reject, or request changes on submitted team task reports.',
+    category: 'Operations',
+  },
+  {
     key: 'view_analytics',
     label: 'View Analytics & Reports',
     description: 'Access the team analytics dashboard and performance metrics.',

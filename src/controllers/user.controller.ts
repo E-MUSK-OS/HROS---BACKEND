@@ -19,6 +19,7 @@ import { SocketService } from '../services/socket.service';
 import { NotificationType } from '@prisma/client';
 
 const TEAM_EDIT_EXCEL_HEADERS = [
+  'User Name',
   'System Role',
   'Department',
   'Job Title / Designation',
@@ -1039,6 +1040,7 @@ export class UserController {
         where: whereClause,
         select: {
           id: true,
+          fullName: true,
           email: true,
           userCode: true,
           role: true,
@@ -1074,6 +1076,7 @@ export class UserController {
         const extra = extraMap.get(m.id);
         const systemRole = m.role === Role.ADMIN ? 'ADMIN' : isSup ? 'SUPERVISOR' : 'USER';
         return {
+          'User Name': m.fullName || '',
           'System Role': systemRole,
           Department: m.department || '',
           'Job Title / Designation': m.jobTitle || '',

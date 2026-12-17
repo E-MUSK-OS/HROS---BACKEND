@@ -1382,10 +1382,11 @@ export class ConversationController {
   static async createGroupConversation(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const isCallerSupervisor = req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && Boolean(req.user!.isSupervisor);
-      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor) {
+      const canCreateGroup = Boolean(req.user!.permissions?.includes('create_group_chats'));
+      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor && !canCreateGroup) {
         res.status(403).json({
           success: false,
-          error: { message: 'Only administrators or department supervisors can create group channels.' },
+          error: { message: 'Only administrators, supervisors, or authorized members can create group channels.' },
         });
         return;
       }
@@ -1516,10 +1517,11 @@ export class ConversationController {
   static async addMembers(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const isCallerSupervisor = req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && Boolean(req.user!.isSupervisor);
-      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor) {
+      const canCreateGroup = Boolean(req.user!.permissions?.includes('create_group_chats'));
+      if (req.user!.role !== Role.ADMIN && !req.user!.isSuperAdmin && !isCallerSupervisor && !canCreateGroup) {
         res.status(403).json({
           success: false,
-          error: { message: 'Only administrators or department supervisors can add members to group channels.' },
+          error: { message: 'Only administrators, supervisors, or authorized members can add members to group channels.' },
         });
         return;
       }
@@ -1681,7 +1683,8 @@ export class ConversationController {
   static async getUserAuditChat(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const admin = req.user!;
-      if (admin.role !== Role.ADMIN) {
+      const canViewUserChats = Boolean(admin.permissions?.includes('view_user_chats'));
+      if (admin.role !== Role.ADMIN && !canViewUserChats) {
         res.status(403).json({ success: false, error: { message: 'Access denied: Workspace Administrator only' } });
         return;
       }

@@ -619,7 +619,8 @@ export class AuthController {
 
   // Logout
   static async logout(req: Request, res: Response): Promise<void> {
-    res.clearCookie('token');
+    const { maxAge: _maxAge, ...clearOpts } = getAuthCookieOptions();
+    res.clearCookie('token', clearOpts);
     res.json({
       success: true,
       data: { message: 'Logged out successfully.' },
