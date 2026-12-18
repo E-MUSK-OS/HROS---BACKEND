@@ -3,6 +3,7 @@ import { prisma } from '../database/prisma';
 import { NotificationType } from '@prisma/client';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
+import { EmailService } from '../services/email.service';
 import { config } from '../config';
 
 export class NotificationController {
@@ -571,6 +572,42 @@ export class NotificationController {
       res.json({
         success: true,
         data: { message: 'Test push notification dispatched.' },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // Admin: Send a test email through the external Vercel mail service
+  static async sendTestMail(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const targetEmail =
+        typeof req.body?.to === 'string' && req.body.to.includes('@')
+          ? req.body.to.trim()
+          : req.user!.email;
+
+      const result = await EmailService.sendEmail({
+        to: targetEmail,
+        subject: '[HROS] Mail Service Test',
+        templateType: 'ADMIN_APPROVAL_GRANTED',
+        html: `<p>Hello ${req.user!.fullName},</p><p>Your HROS Mail Service (Vercel SMTP) integration is working properly.</p>`,
+        text: `Hello ${req.user!.fullName},\n\nYour HROS Mail Service (Vercel SMTP) integration is working properly.`,
+      });
+
+      if (!result.accepted) {
+        res.status(502).json({
+          success: false,
+          error: { message: result.error || 'Failed to deliver test email.' },
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: {
+          message: `Test email dispatched to ${targetEmail}.`,
+          messageId: result.messageId,
+        },
       });
     } catch (error) {
       next(error);

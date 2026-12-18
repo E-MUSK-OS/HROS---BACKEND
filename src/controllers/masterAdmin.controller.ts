@@ -618,10 +618,12 @@ export class MasterAdminController {
         },
       });
 
-      // Send email notification to approved applicant
-      await EmailService.sendAdminApprovalGranted({
+      // Send email notification to approved applicant (non-blocking)
+      EmailService.sendAdminApprovalGranted({
         to: updated.email,
         userName: updated.fullName,
+      }).catch((err) => {
+        console.warn('[MasterAdminController] Optional approval granted email failed:', err?.message || err);
       });
 
       // Send real-time notification and push alert to user

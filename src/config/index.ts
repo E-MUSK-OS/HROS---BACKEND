@@ -37,18 +37,9 @@ export const config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   cookieSecret: process.env.COOKIE_SECRET || devFallbackCookieSecret,
 
-  // Email
-  emailProvider: process.env.EMAIL_PROVIDER || (process.env.SMTP_USER ? 'smtp' : 'log'),
-  emailFrom:
-    process.env.EMAIL_FROM ||
-    (process.env.SMTP_USER ? `HROS Workspace <${process.env.SMTP_USER}>` : ''),
-  smtp: {
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: parseInt(process.env.SMTP_PORT || '465', 10),
-    user: process.env.SMTP_USER || '',
-    password: process.env.SMTP_PASSWORD || '',
-    secure: process.env.SMTP_SECURE !== 'false',
-  },
+  // Mail Microservice (Vercel)
+  mailServiceUrl: (process.env.MAIL_SERVICE_URL || '').trim().replace(/\/$/, ''),
+  mailServiceSecret: (process.env.MAIL_SERVICE_SECRET || '').trim(),
 
   // Cloudinary Storage
   cloudinary: {

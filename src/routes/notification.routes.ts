@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { NotificationController } from '../controllers/notification.controller';
 import { requireAuth } from '../middlewares/auth.middleware';
+import { requireAdmin } from '../middlewares/role.middleware';
 
 const router = Router();
 
@@ -25,5 +26,8 @@ router.put('/preferences', NotificationController.updatePreferences);
 router.post('/push/subscribe', NotificationController.subscribePush);
 router.post('/push/unsubscribe', NotificationController.unsubscribePush);
 router.post('/push/test', NotificationController.sendTestPush);
+
+// Admin: Test external mail service delivery
+router.post('/mail/test', requireAdmin, NotificationController.sendTestMail);
 
 export default router;

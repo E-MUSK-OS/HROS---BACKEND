@@ -225,14 +225,16 @@ export class AuthController {
         },
       });
 
-      // Send approval request notification email to Master Admin
-      await EmailService.sendAdminApprovalRequest({
+      // Send approval request notification email to Master Admin (non-blocking)
+      EmailService.sendAdminApprovalRequest({
         applicantName: user.fullName,
         applicantEmail: user.email,
         token: rawToken,
         phone: user.phone,
         department: user.department,
         jobTitle: user.jobTitle,
+      }).catch((err) => {
+        console.warn('[AuthController] Optional admin approval request email failed:', err?.message || err);
       });
 
       // Notify Master Admins with real-time alert and persistent registration notification
@@ -324,10 +326,12 @@ export class AuthController {
           },
         });
 
-        // Send confirmation to applicant
-        await EmailService.sendAdminApprovalGranted({
+        // Send confirmation to applicant (non-blocking)
+        EmailService.sendAdminApprovalGranted({
           to: user.email,
           userName: user.fullName,
+        }).catch((err) => {
+          console.warn('[AuthController] Optional admin approval granted email failed:', err?.message || err);
         });
 
         await AuditService.log({
@@ -503,12 +507,22 @@ export class AuthController {
             },
           });
 
-          await EmailService.sendLoginVerificationOtp({
+          const otpEmailResult = await EmailService.sendLoginVerificationOtp({
             to: user.email,
             userName: user.fullName,
             otp: generatedOtp,
             expiresMinutes: 10,
           });
+
+          if (!otpEmailResult.accepted) {
+            res.status(502).json({
+              success: false,
+              error: {
+                message: 'Unable to deliver your verification OTP email right now. Please try again shortly.',
+              },
+            });
+            return;
+          }
 
           res.json({
             success: true,
@@ -859,7 +873,7 @@ export class AuthController {
         res.status(502).json({
           success: false,
           error: {
-            message: 'Unable to deliver the OTP email right now. Please verify SMTP connectivity and try again.',
+            message: 'Unable to deliver the OTP email right now. Please try again shortly.',
           },
         });
         return;

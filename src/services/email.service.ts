@@ -1,7 +1,7 @@
-import nodemailer from 'nodemailer';
 import { config } from '../config';
 import { prisma } from '../database/prisma';
 import { EmailStatus } from '@prisma/client';
+import { MailClient } from './mail.service';
 
 export interface SendEmailOptions {
   to: string;
@@ -12,68 +12,30 @@ export interface SendEmailOptions {
 }
 
 export class EmailService {
-  private static transporter: nodemailer.Transporter | null = null;
-
-  private static getTransporter(): nodemailer.Transporter | null {
-    if (this.transporter) return this.transporter;
-
-    if (config.emailProvider === 'smtp' && config.smtp.user) {
-      this.transporter = nodemailer.createTransport({
-        host: config.smtp.host,
-        port: config.smtp.port,
-        secure: config.smtp.secure,
-        auth: {
-          user: config.smtp.user,
-          pass: config.smtp.password,
-        },
-        family: 4,
-        connectionTimeout: 15000,
-        greetingTimeout: 10000,
-        socketTimeout: 20000,
-      } as nodemailer.TransportOptions);
-      return this.transporter;
-    }
-    return null;
-  }
-
-  private static createFallbackStartTlsTransporter(): nodemailer.Transporter | null {
-    if (config.emailProvider !== 'smtp' || !config.smtp.user) return null;
-    const fallbackPort = config.smtp.port === 587 ? 465 : 587;
-    const fallbackSecure = fallbackPort === 465;
-    return nodemailer.createTransport({
-      host: config.smtp.host,
-      port: fallbackPort,
-      secure: fallbackSecure,
-      requireTLS: !fallbackSecure,
-      auth: {
-        user: config.smtp.user,
-        pass: config.smtp.password,
-      },
-      family: 4,
-      connectionTimeout: 15000,
-      greetingTimeout: 10000,
-      socketTimeout: 20000,
-    } as nodemailer.TransportOptions);
-  }
-
   static async verifyConnection(): Promise<boolean> {
-    if (config.emailProvider !== 'smtp') {
-      console.log(`ℹ Email Service: Running in "${config.emailProvider}" simulation mode`);
-      return true;
-    }
-
-    const transporter = this.getTransporter();
-    if (!transporter) {
-      console.warn('⚠ Email Service: SMTP credentials not fully configured in .env');
-      return false;
+    if (!MailClient.isConfigured()) {
+      console.info('ℹ Email Service: MAIL_SERVICE_URL/MAIL_SERVICE_SECRET not set; running in simulation mode outside production');
+      return config.env !== 'production';
     }
 
     try {
-      await transporter.verify();
-      console.log(`✔ Live Email Service (Gmail SMTP): CONNECTED (${config.smtp.user})`);
-      return true;
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${config.mailServiceUrl}/api/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutHandle);
+      const json: any = await res.json().catch(() => ({}));
+      const ok = res.ok && Boolean(json?.ok);
+      if (ok) {
+        console.log(`✔ External Mail Service: CONNECTED (${config.mailServiceUrl})`);
+      } else {
+        console.warn(`⚠ External Mail Service: Health check returned status ${res.status}`);
+      }
+      return ok;
     } catch (err: any) {
-      console.warn(`⚠ Email Service (SMTP): Connection test failed -> ${err.message}`);
+      console.warn(`⚠ External Mail Service: Health check unreachable -> ${err?.message || 'error'}`);
       return false;
     }
   }
@@ -81,7 +43,6 @@ export class EmailService {
   static async sendEmail(options: SendEmailOptions): Promise<{ accepted: boolean; messageId?: string; error?: string }> {
     const { to, subject, templateType, html, text } = options;
 
-    // Create tracking record
     const delivery = await prisma.emailDelivery.create({
       data: {
         recipientEmail: to,
@@ -93,148 +54,38 @@ export class EmailService {
       },
     });
 
-    // 1. In production on Render, use Vercel HTTPS Email Relay (Port 443 -> Vercel -> Port 465 Gmail SMTP)
-    // This completely bypasses Render Free Tier's port 465/587 outbound firewall block!
-    if (config.env === 'production' || process.env.RENDER || config.frontendUrl.includes('vercel.app')) {
-      try {
-        const relayUrl = `${config.frontendUrl}/api/send-email`;
-        const relaySecret =
-          process.env.INTERNAL_EMAIL_SECRET ||
-          config.jwtSecret ||
-          'hros-secure-internal-relay-secret-2026';
+    const result = await MailClient.send({
+      to,
+      subject,
+      html,
+      text,
+    });
 
-        const response = await fetch(relayUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            secret: relaySecret,
-            to,
-            subject,
-            html,
-            text,
-          }),
-        });
+    if (result.accepted) {
+      await prisma.emailDelivery
+        .update({
+          where: { id: delivery.id },
+          data: {
+            status: EmailStatus.ACCEPTED,
+            providerMessageId: result.messageId,
+          },
+        })
+        .catch(() => {});
 
-        const data: any = await response.json().catch(() => ({}));
-
-        if (response.ok && data?.success) {
-          await prisma.emailDelivery.update({
-            where: { id: delivery.id },
-            data: {
-              status: EmailStatus.ACCEPTED,
-              providerMessageId: data.messageId,
-            },
-          });
-
-          console.log(`[Live Email Dispatched via Vercel Gmail Relay]: Sent to ${to} (MessageId: ${data.messageId})`);
-          return { accepted: true, messageId: data.messageId };
-        } else {
-          console.warn('[Vercel Relay Notice]: Relay error:', data?.error || response.statusText);
-        }
-      } catch (relayErr: any) {
-        console.warn('[Vercel Relay Notice]: Relay unreachable, falling back to direct SMTP...', relayErr.message);
-      }
+      return { accepted: true, messageId: result.messageId };
     }
 
-    const transporter = this.getTransporter();
-
-    if (!transporter) {
-      // In log mode or when SMTP credentials not provided
-      const pseudoId = `msg-log-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-      console.log(`\n======================================================`);
-      console.log(`[HROS EMAIL DISPATCHER] (Mode: ${config.emailProvider})`);
-      console.log(`To: ${to}`);
-      console.log(`Subject: ${subject}`);
-      console.log(`Template: ${templateType}`);
-      console.log(`------------------------------------------------------`);
-      console.log(text);
-      console.log(`======================================================\n`);
-
-      await prisma.emailDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          status: EmailStatus.ACCEPTED,
-          providerMessageId: pseudoId,
-        },
-      });
-
-      return { accepted: true, messageId: pseudoId };
-    }
-
-    try {
-      const info = await transporter.sendMail({
-        from: config.emailFrom,
-        to,
-        subject,
-        text,
-        html,
-      });
-
-      await prisma.emailDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          status: EmailStatus.ACCEPTED,
-          providerMessageId: info.messageId,
-        },
-      });
-
-      console.log(`[Live Email Dispatched via Gmail SMTP]: Sent to ${to} (MessageId: ${info.messageId})`);
-      return { accepted: true, messageId: info.messageId };
-    } catch (err: any) {
-      this.transporter = null;
-      const firstError = err?.message || 'SMTP delivery failed';
-      console.warn('[EmailService Primary SMTP Failed, retrying fallback port]:', firstError);
-
-      // Retry once via alternate SMTP port (587 STARTTLS <-> 465 SSL)
-      const fallbackTransporter = this.createFallbackStartTlsTransporter();
-      if (fallbackTransporter) {
-        try {
-          const retryInfo = await fallbackTransporter.sendMail({
-            from: config.emailFrom,
-            to,
-            subject,
-            text,
-            html,
-          });
-
-          await prisma.emailDelivery.update({
-            where: { id: delivery.id },
-            data: {
-              status: EmailStatus.ACCEPTED,
-              providerMessageId: retryInfo.messageId,
-              attempts: 2,
-            },
-          });
-
-          console.log(`[Live Email Dispatched via Fallback SMTP]: Sent to ${to} (MessageId: ${retryInfo.messageId})`);
-          return { accepted: true, messageId: retryInfo.messageId };
-        } catch (retryErr: any) {
-          const retryMsg = retryErr?.message || firstError;
-          console.error('[EmailService Fallback Error]:', retryMsg);
-          await prisma.emailDelivery.update({
-            where: { id: delivery.id },
-            data: {
-              status: EmailStatus.FAILED,
-              errorMessage: retryMsg,
-              attempts: 2,
-            },
-          });
-          return { accepted: false, error: retryMsg };
-        }
-      }
-
-      console.error('[EmailService Error]:', firstError);
-
-      await prisma.emailDelivery.update({
+    await prisma.emailDelivery
+      .update({
         where: { id: delivery.id },
         data: {
           status: EmailStatus.FAILED,
-          errorMessage: firstError,
+          errorMessage: result.error || 'Mail delivery failed',
         },
-      });
+      })
+      .catch(() => {});
 
-      return { accepted: false, error: firstError };
-    }
+    return { accepted: false, error: result.error || 'Mail delivery failed' };
   }
 
   // --- Templates ---
