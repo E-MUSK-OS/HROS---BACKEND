@@ -291,17 +291,23 @@ Sent by HROS
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${subject}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 32px 16px; color: #021024; }
-    .card { max-width: 560px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #EAF4FC; margin: 0; padding: 24px 12px; color: #021024; }
+    .card { max-width: 560px; width: 100%; box-sizing: border-box; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; border: 1px solid #C1E8FF; padding: 40px 32px; box-shadow: 0 10px 30px rgba(5, 38, 89, 0.08); }
     .logo-badge { display: inline-block; width: 44px; height: 44px; line-height: 44px; text-align: center; vertical-align: middle; background-color: #052659; color: #FFFFFF; font-weight: 900; font-size: 22px; border-radius: 12px; margin-bottom: 24px; text-decoration: none; mso-line-height-rule: exactly; }
     h1 { font-size: 24px; font-weight: 800; color: #021024; margin: 0 0 14px 0; }
     p { font-size: 15px; line-height: 1.6; color: #1E4D7B; margin: 0 0 16px 0; }
-    .otp-container { text-align: center; margin: 28px 0; padding: 24px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; }
-    .otp-code { display: inline-block; background-color: #052659; color: #FFFFFF; font-size: 38px; font-weight: 900; letter-spacing: 12px; padding: 14px 28px 14px 40px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; box-shadow: 0 6px 18px rgba(5, 38, 89, 0.25); }
+    .otp-container { text-align: center; margin: 28px 0; padding: 22px 16px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; box-sizing: border-box; max-width: 100%; }
+    .otp-code { display: inline-block; max-width: 100%; box-sizing: border-box; background-color: #052659; color: #FFFFFF; font-size: 28px; font-weight: 900; letter-spacing: 6px; padding: 14px 20px 14px 26px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; box-shadow: 0 6px 18px rgba(5, 38, 89, 0.25); white-space: nowrap; }
     .otp-label { font-size: 11px; text-transform: uppercase; font-weight: 800; color: #5483B3; letter-spacing: 2px; margin-bottom: 12px; }
     .expiry { font-size: 13px; color: #1E4D7B; margin-top: 14px; font-weight: 600; }
     .notice { background: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 10px; padding: 14px; font-size: 13px; color: #1E4D7B; margin-top: 24px; line-height: 1.5; }
     .footer { text-align: center; font-size: 12px; color: #5483B3; margin-top: 32px; }
+    @media only screen and (max-width: 480px) {
+      body { padding: 16px 8px !important; }
+      .card { padding: 24px 16px !important; }
+      .otp-container { padding: 16px 10px !important; margin: 20px 0 !important; }
+      .otp-code { font-size: 22px !important; letter-spacing: 4px !important; padding: 12px 14px 12px 18px !important; }
+    }
   </style>
 </head>
 <body>
@@ -320,9 +326,9 @@ Sent by HROS
     <p>Hello <strong>${params.userName}</strong>,</p>
     <p>We received a request to reset the password for your HROS <strong>${roleText}</strong> account (<span style="color:#052659; font-weight:600;">${params.to}</span>).</p>
     
-    <div class="otp-container">
+    <div class="otp-container" style="text-align: center; margin: 24px 0; padding: 20px 12px; background-color: #F0F8FF; border: 1px solid #C1E8FF; border-radius: 14px; box-sizing: border-box; max-width: 100%;">
       <div class="otp-label">Your One-Time Password (OTP)</div>
-      <div class="otp-code">${params.otp}</div>
+      <div class="otp-code" style="display: inline-block; max-width: 100%; box-sizing: border-box; background-color: #052659; color: #FFFFFF; font-size: 26px; font-weight: 900; letter-spacing: 6px; padding: 12px 18px 12px 24px; border-radius: 12px; font-family: 'Courier New', Courier, monospace; white-space: nowrap;">${params.otp}</div>
       <div class="expiry">⏱ Valid for <strong>${expiresMinutes} minutes</strong></div>
     </div>
 
