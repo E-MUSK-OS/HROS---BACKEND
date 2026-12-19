@@ -21,12 +21,21 @@ export class ReportController {
       // - Department Supervisor sees reports for tasks they provided, their department members' tasks, or their own
       // - Regular user sees their own submitted reports or reports for tasks they assigned
       if (!user.isSuperAdmin) {
+        const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
           andConditions.push({
             OR: [
               { submitter: { adminId: user.userId } },
               { task: { creatorId: user.userId } },
               { task: { project: { creatorId: user.userId } } },
+            ],
+          });
+        } else if (canViewAllReports) {
+          andConditions.push({
+            OR: [
+              { submitter: { adminId: user.adminId } },
+              { submitterId: user.userId },
+              { task: { creatorId: user.userId } },
             ],
           });
         } else if (user.isSupervisor && user.department && user.adminId) {
@@ -118,11 +127,24 @@ export class ReportController {
 
       // Visibility Authorization Check:
       if (!user.isSuperAdmin) {
+        const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
           const belongsToCompany =
             report.submitter?.adminId === user.userId ||
             report.task?.creatorId === user.userId ||
             report.task?.project?.creatorId === user.userId;
+          if (!belongsToCompany) {
+            res.status(403).json({
+              success: false,
+              error: { message: 'Access denied. This report does not belong to your company.' },
+            });
+            return;
+          }
+        } else if (canViewAllReports) {
+          const belongsToCompany =
+            report.submitter?.adminId === user.adminId ||
+            report.submitterId === user.userId ||
+            report.task?.creatorId === user.userId;
           if (!belongsToCompany) {
             res.status(403).json({
               success: false,
@@ -408,8 +430,11 @@ export class ReportController {
       ];
 
       if (!user.isSuperAdmin) {
+        const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
           andConditions.push({ adminId: user.userId });
+        } else if (canViewAllReports) {
+          andConditions.push({ adminId: user.adminId });
         } else if (user.isSupervisor && user.department && user.adminId) {
           andConditions.push({
             OR: [
@@ -595,8 +620,15 @@ export class ReportController {
 
       // Company & Supervisor department authorization check
       if (!user.isSuperAdmin) {
+        const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
           const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId;
+          if (!belongs) {
+            res.status(403).json({ success: false, error: { message: 'Access denied.' } });
+            return;
+          }
+        } else if (canViewAllReports) {
+          const belongs = targetUser.id === user.userId || targetUser.adminId === user.adminId;
           if (!belongs) {
             res.status(403).json({ success: false, error: { message: 'Access denied.' } });
             return;

@@ -41,6 +41,20 @@ export interface PushPayload {
   data?: any;
 }
 
+export interface PushSubscriptionResult {
+  endpoint: string;
+  statusCode?: number;
+  ok: boolean;
+  error?: string;
+}
+
+export interface PushDeliveryResult {
+  subscriptions: number;
+  sent: number;
+  failed: number;
+  results: PushSubscriptionResult[];
+}
+
 export class NotificationService {
   /**
    * Helper to check if user preferences permit this notification type
@@ -89,30 +103,37 @@ export class NotificationService {
   /**
    * Send Web Push notification to all active devices registered for a user
    */
-  static async sendPushToUser(userId: string, payload: PushPayload): Promise<void> {
+  static async sendPushToUser(userId: string, payload: PushPayload): Promise<PushDeliveryResult> {
     try {
       const subscriptions = await prisma.pushSubscription.findMany({
         where: { userId },
       });
 
-      if (!subscriptions.length) return;
+      if (!subscriptions.length) return { subscriptions: 0, sent: 0, failed: 0, results: [] };
+
+      let sent = 0;
+      let failed = 0;
+      const results: PushSubscriptionResult[] = [];
+      const targetUrl = payload.url || '/notifications';
 
       const pushData = JSON.stringify({
         title: payload.title,
         body: payload.body,
+        url: targetUrl,
         icon: payload.icon || '/icon-192.png',
         badge: payload.badge || '/icon.png',
         tag: payload.tag || 'hros-notification',
         timestamp: Date.now(),
         data: {
-          url: payload.url || '/notifications',
+          url: targetUrl,
           ...payload.data,
         },
       });
 
       const sendPromises = subscriptions.map(async (sub) => {
+        const shortEndpoint = `${sub.endpoint.slice(0, 48)}...`;
         try {
-          await webpush.sendNotification(
+          const response = await webpush.sendNotification(
             {
               endpoint: sub.endpoint,
               keys: {
@@ -122,26 +143,47 @@ export class NotificationService {
             },
             pushData,
             {
-              urgency: payload.priority === 'URGENT' ? 'high' : 'normal',
+              urgency: 'high',
               TTL: 86400, // 24 hours
+              timeout: 5000,
             }
           );
+          sent += 1;
+          console.log(`[WebPush] Delivered to user ${userId} (${shortEndpoint}) -> status ${response.statusCode}`);
+          results.push({ endpoint: shortEndpoint, statusCode: response.statusCode, ok: true });
         } catch (error: any) {
-          // If subscription is 404 or 410 (expired/unregistered), safely remove from DB
-          if (error.statusCode === 404 || error.statusCode === 410) {
-            console.log(`[WebPush] Pruning expired subscription for user ${userId} (${sub.endpoint.slice(0, 30)}...)`);
+          failed += 1;
+          const statusCode = error?.statusCode;
+          const errorBody = error?.body ? String(error.body).slice(0, 300) : '';
+          console.warn(
+            `[WebPush Error] User ${userId} (${shortEndpoint}) -> status=${statusCode ?? 'unknown'} msg=${error?.message} body=${errorBody}`
+          );
+          if (statusCode === 404 || statusCode === 410) {
+            console.log(`[WebPush] Pruning expired (${statusCode}) subscription for user ${userId} (${shortEndpoint})`);
             await prisma.pushSubscription.delete({
               where: { id: sub.id },
             }).catch(() => {});
-          } else {
-            console.warn(`[WebPush Error] Delivery failed to endpoint for user ${userId}:`, error.message);
+          } else if (statusCode === 401 || statusCode === 403) {
+            console.error(
+              `[WebPush VAPID Mismatch] (${statusCode}) Verify VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT on backend match NEXT_PUBLIC_VAPID_PUBLIC_KEY on frontend.`
+            );
+          } else if (statusCode === 400) {
+            console.error(`[WebPush Bad Request] (400) Invalid subscription or payload for ${shortEndpoint}: ${errorBody}`);
           }
+          results.push({
+            endpoint: shortEndpoint,
+            statusCode,
+            ok: false,
+            error: errorBody || error?.message || 'Push delivery failed',
+          });
         }
       });
 
       await Promise.allSettled(sendPromises);
+      return { subscriptions: subscriptions.length, sent, failed, results };
     } catch (err: any) {
       console.warn(`[WebPush] Error dispatching push for user ${userId}:`, err.message);
+      return { subscriptions: 0, sent: 0, failed: 1, results: [] };
     }
   }
 
@@ -215,7 +257,9 @@ export class NotificationService {
       });
       SocketService.notifyUser(params.userId, 'unread_count', { unreadCount });
 
-      // 4. Send Web Push Notification if not opted-out
+      // 4. Send Web Push to subscribed devices. The service worker suppresses the alert
+      // when that browser already has a visible HROS window, avoiding duplicate alerts
+      // without relying on Socket.IO connection state (which can be stale).
       const pushEnabled = prefs?.pushNotifications !== false;
       if (pushEnabled && !params.skipPush) {
         this.sendPushToUser(params.userId, {

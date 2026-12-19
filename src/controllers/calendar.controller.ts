@@ -1,6 +1,20 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
 import { SocketService } from '../services/socket.service';
+import { NotificationService } from '../services/notification.service';
+import { NotificationType } from '@prisma/client';
+import { ensureCalendarSchema } from '../database/ensureCalendarSchema';
+
+function getTodayRangeIST(): { startOfToday: Date; endOfToday: Date } {
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(Date.now() + istOffsetMs);
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth();
+  const d = istNow.getUTCDate();
+  const startOfToday = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - istOffsetMs);
+  const endOfToday = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - istOffsetMs);
+  return { startOfToday, endOfToday };
+}
 
 export class CalendarController {
   /**
@@ -8,6 +22,7 @@ export class CalendarController {
    */
   static async listEvents(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const userId = req.user!.userId;
       const { month, year, date, upcoming } = req.query;
 
@@ -33,9 +48,25 @@ export class CalendarController {
         orderBy: { date: 'asc' },
       });
 
+      const hasTimeMap = new Map<string, boolean>();
+      if (events.length > 0) {
+        const rows = await prisma.$queryRawUnsafe<Array<{ id: string; hasTime: boolean }>>(
+          `SELECT "id", "hasTime" FROM "CalendarEvent" WHERE "id" = ANY($1::text[])`,
+          events.map((e) => e.id)
+        );
+        for (const r of rows) {
+          hasTimeMap.set(r.id, Boolean(r.hasTime));
+        }
+      }
+
+      const enrichedEvents = events.map((ev) => ({
+        ...ev,
+        hasTime: hasTimeMap.has(ev.id) ? hasTimeMap.get(ev.id)! : true,
+      }));
+
       res.json({
         success: true,
-        data: { events },
+        data: { events: enrichedEvents },
       });
     } catch (error) {
       next(error);
@@ -47,8 +78,10 @@ export class CalendarController {
    */
   static async createEvent(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const userId = req.user!.userId;
-      const { title, description, date, category, reminderMinutes, color } = req.body;
+      const { title, description, date, category, reminderMinutes, color, hasTime } = req.body;
+      const hasTimeVal = hasTime !== false;
 
       if (!title || !title.trim()) {
         res.status(400).json({ success: false, error: { message: 'Title is required' } });
@@ -66,7 +99,11 @@ export class CalendarController {
         return;
       }
 
-      const minutesBefore = typeof reminderMinutes === 'number' ? Math.max(0, reminderMinutes) : 10;
+      const minutesBefore = hasTimeVal
+        ? typeof reminderMinutes === 'number'
+          ? Math.max(0, reminderMinutes)
+          : 10
+        : 0;
       const remindAt = new Date(targetDate.getTime() - minutesBefore * 60 * 1000);
 
       // Prevent accidental rapid duplicate submissions (within 5 seconds)
@@ -82,7 +119,7 @@ export class CalendarController {
       if (recentDuplicate) {
         res.status(200).json({
           success: true,
-          data: { event: recentDuplicate },
+          data: { event: { ...recentDuplicate, hasTime: hasTimeVal } },
         });
         return;
       }
@@ -97,15 +134,29 @@ export class CalendarController {
           reminderMinutes: minutesBefore,
           remindAt,
           color: color || '#3B82F6',
-          isReminded: remindAt < new Date(), // If scheduled in the past or immediately, flag handled
+          isReminded: hasTimeVal ? remindAt < new Date() : false,
         },
       });
 
-      SocketService.notifyUser(userId, 'calendar:event_created', event);
+      if (!hasTimeVal) {
+        await prisma.$executeRawUnsafe(
+          `UPDATE "CalendarEvent" SET "hasTime" = false WHERE "id" = $1`,
+          event.id
+        );
+      }
+
+      const enrichedEvent = { ...event, hasTime: hasTimeVal };
+
+      // If this is a no-time reminder created for today, trigger it right away if not yet notified
+      if (!hasTimeVal) {
+        await CalendarController.triggerDailyNoTimeReminders(userId).catch(() => {});
+      }
+
+      SocketService.notifyUser(userId, 'calendar:event_created', enrichedEvent);
 
       res.status(201).json({
         success: true,
-        data: { event },
+        data: { event: enrichedEvent },
       });
     } catch (error) {
       next(error);
@@ -117,9 +168,10 @@ export class CalendarController {
    */
   static async updateEvent(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const userId = req.user!.userId;
       const id = req.params.id as string;
-      const { title, description, date, category, reminderMinutes, color } = req.body;
+      const { title, description, date, category, reminderMinutes, color, hasTime } = req.body;
 
       const existing = await prisma.calendarEvent.findUnique({
         where: { id },
@@ -174,11 +226,25 @@ export class CalendarController {
         data: updateData,
       });
 
-      SocketService.notifyUser(userId, 'calendar:event_updated', updated);
+      if (typeof hasTime === 'boolean') {
+        await prisma.$executeRawUnsafe(
+          `UPDATE "CalendarEvent" SET "hasTime" = $1 WHERE "id" = $2`,
+          hasTime,
+          id
+        );
+      }
+
+      const htRows = await prisma.$queryRawUnsafe<Array<{ hasTime: boolean }>>(
+        `SELECT "hasTime" FROM "CalendarEvent" WHERE "id" = $1`,
+        id
+      );
+      const enrichedUpdated = { ...updated, hasTime: htRows[0]?.hasTime ?? true };
+
+      SocketService.notifyUser(userId, 'calendar:event_updated', enrichedUpdated);
 
       res.json({
         success: true,
-        data: { event: updated },
+        data: { event: enrichedUpdated },
       });
     } catch (error) {
       next(error);
@@ -190,6 +256,7 @@ export class CalendarController {
    */
   static async toggleComplete(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const userId = req.user!.userId;
       const id = req.params.id as string;
 
@@ -217,11 +284,30 @@ export class CalendarController {
         },
       });
 
-      SocketService.notifyUser(userId, 'calendar:event_updated', updated);
+      if (newIsCompleted) {
+        await prisma.notification
+          .updateMany({
+            where: {
+              userId,
+              type: NotificationType.CALENDAR_REMINDER,
+              isRead: false,
+            },
+            data: { isRead: true, readAt: new Date() },
+          })
+          .catch(() => {});
+      }
+
+      const htRows = await prisma.$queryRawUnsafe<Array<{ hasTime: boolean }>>(
+        `SELECT "hasTime" FROM "CalendarEvent" WHERE "id" = $1`,
+        id
+      );
+      const enrichedUpdated = { ...updated, hasTime: htRows[0]?.hasTime ?? true };
+
+      SocketService.notifyUser(userId, 'calendar:event_updated', enrichedUpdated);
 
       res.json({
         success: true,
-        data: { event: updated },
+        data: { event: enrichedUpdated },
       });
     } catch (error) {
       next(error);
@@ -233,6 +319,7 @@ export class CalendarController {
    */
   static async deleteEvent(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const userId = req.user!.userId;
       const id = req.params.id as string;
 
@@ -261,6 +348,79 @@ export class CalendarController {
     } catch (error) {
       next(error);
     }
+  }
+
+  /**
+   * Trigger notifications for today's no-time reminders on user's first login/visit of the day
+   */
+  static async triggerDailyNoTimeReminders(userId: string): Promise<void> {
+    await ensureCalendarSchema();
+    const { startOfToday, endOfToday } = getTodayRangeIST();
+
+    const dueNoTime = await prisma.$queryRawUnsafe<
+      Array<{ id: string; title: string; description: string | null; date: Date; category: string }>
+    >(
+      `SELECT "id", "title", "description", "date", "category"
+       FROM "CalendarEvent"
+       WHERE "userId" = $1
+         AND "hasTime" = false
+         AND "isCompleted" = false
+         AND "isReminded" = false
+         AND "date" >= $2
+         AND "date" <= $3`,
+      userId,
+      startOfToday,
+      endOfToday
+    );
+
+    for (const ev of dueNoTime) {
+      const affected = await prisma.$executeRawUnsafe(
+        `UPDATE "CalendarEvent" SET "isReminded" = true, "remindedAt" = NOW() WHERE "id" = $1 AND "isReminded" = false`,
+        ev.id
+      );
+      if (Number(affected) > 0) {
+        await NotificationService.create({
+          userId,
+          title: `📅 Today's Reminder: ${ev.title}`,
+          message: ev.description ? `Scheduled for today • ${ev.description}` : 'Scheduled for today',
+          type: NotificationType.CALENDAR_REMINDER,
+          link: '/calendar',
+          priority: 'HIGH',
+          metadata: { calendarEventId: ev.id, date: ev.date, category: ev.category, noTime: true },
+        }).catch(() => {});
+
+        SocketService.notifyUser(userId, 'calendar:reminder_due', {
+          id: ev.id,
+          title: ev.title,
+          category: ev.category,
+          date: ev.date,
+          minutesText: 'Scheduled for today',
+        });
+      }
+    }
+  }
+
+  /**
+   * Count active (uncompleted and not yet expired) reminders for today
+   */
+  static async countActiveTodayReminders(userId: string): Promise<number> {
+    await ensureCalendarSchema();
+    const { startOfToday, endOfToday } = getTodayRangeIST();
+    const now = new Date();
+    const rows = await prisma.$queryRawUnsafe<Array<{ total: number }>>(
+      `SELECT COUNT(*)::int AS total
+       FROM "CalendarEvent"
+       WHERE "userId" = $1
+         AND "isCompleted" = false
+         AND "date" >= $2
+         AND "date" <= $3
+         AND ("hasTime" = false OR "date" >= $4)`,
+      userId,
+      startOfToday,
+      endOfToday,
+      now
+    );
+    return Number(rows?.[0]?.total || 0);
   }
 }
 

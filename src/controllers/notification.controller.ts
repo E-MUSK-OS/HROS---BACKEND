@@ -5,6 +5,7 @@ import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
 import { EmailService } from '../services/email.service';
 import { config } from '../config';
+import { CalendarController } from './calendar.controller';
 
 export class NotificationController {
   private static getUnreadWhere(userId: string, isSuperAdmin: boolean): any {
@@ -60,6 +61,7 @@ export class NotificationController {
       const adminId = (req.user as any).adminId as string | undefined | null;
 
       await NotificationController.cleanupSeenChatNotifications(userId);
+      await CalendarController.triggerDailyNoTimeReminders(userId).catch(() => {});
       const unreadWhere = NotificationController.getUnreadWhere(userId, isSuperAdmin);
 
       // Build announcement visibility filter matching AnnouncementController.listAnnouncements
@@ -80,7 +82,7 @@ export class NotificationController {
       }
       announcementAnd.push({ reads: { none: { userId } } });
 
-      const [groupedNotifs, unreadAnnouncements, unreadChatsRaw, pendingApprovals] = await Promise.all([
+      const [groupedNotifs, unreadAnnouncements, unreadChatsRaw, pendingApprovals, activeTodayReminders] = await Promise.all([
         prisma.notification.groupBy({
           by: ['type'],
           where: unreadWhere,
@@ -103,6 +105,7 @@ export class NotificationController {
               },
             })
           : Promise.resolve(0),
+        CalendarController.countActiveTodayReminders(userId).catch(() => 0),
       ]);
 
       const typeCounts = new Map<string, number>();
@@ -129,7 +132,7 @@ export class NotificationController {
         'REPORT_CHANGES_REQUESTED',
       ]);
       const unreadLeaves = sumTypes(['LEAVE_REQUEST', 'LEAVE_APPROVED', 'LEAVE_REJECTED']);
-      const unreadCalendar = sumTypes(['CALENDAR_REMINDER', 'BIRTHDAY']);
+      const unreadCalendar = activeTodayReminders + sumTypes(['BIRTHDAY']);
       const unreadTeam = sumTypes(['USER_REGISTRATION', 'USER_APPROVED']);
       const unreadChats = Number(unreadChatsRaw?.[0]?.total || 0);
 
@@ -561,7 +564,7 @@ export class NotificationController {
     try {
       const userId = req.user!.userId;
 
-      await NotificationService.sendPushToUser(userId, {
+      const delivery = await NotificationService.sendPushToUser(userId, {
         title: 'HROS Notifications Active',
         body: 'Push notifications are successfully configured and active on this device!',
         url: '/notifications',
@@ -569,9 +572,25 @@ export class NotificationController {
         priority: 'HIGH',
       });
 
+      if (delivery.subscriptions === 0) {
+        res.status(409).json({
+          success: false,
+          error: { message: 'This account has no registered background push subscription. Enable Push Notifications on this device again.' },
+        });
+        return;
+      }
+      if (delivery.sent === 0) {
+        res.status(502).json({
+          success: false,
+          error: { message: 'The push service could not deliver the test notification. Check the server VAPID configuration and push subscription.' },
+          data: { delivery },
+        });
+        return;
+      }
+
       res.json({
         success: true,
-        data: { message: 'Test push notification dispatched.' },
+        data: { message: `Test push sent to ${delivery.sent} device(s).`, delivery },
       });
     } catch (error) {
       next(error);

@@ -644,6 +644,7 @@ model CalendarEvent {
   title           String
   description     String?
   date            DateTime
+  hasTime         Boolean   @default(true)
   category        String    @default("GENERAL") // CALL, MEETING, TASK, PERSONAL, GENERAL
   reminderMinutes Int       @default(10) // 0, 5, 10, 15, 30, 60 min before
   remindAt        DateTime

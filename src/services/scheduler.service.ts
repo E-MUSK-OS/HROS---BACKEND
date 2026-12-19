@@ -4,6 +4,7 @@ import { TaskStatus, NotificationType, AnnouncementStatus, InvitationStatus } fr
 import { SocketService } from './socket.service';
 import { NotificationService } from './notification.service';
 import { config } from '../config';
+import { ensureCalendarSchema } from '../database/ensureCalendarSchema';
 
 export class SchedulerService {
   static init(): void {
@@ -222,14 +223,27 @@ export class SchedulerService {
    */
   static async checkDueReminders(): Promise<void> {
     try {
+      await ensureCalendarSchema();
       const now = new Date();
-      const dueReminders = await prisma.calendarEvent.findMany({
-        where: {
-          isReminded: false,
-          isCompleted: false,
-          remindAt: { lte: now },
-        },
-      });
+      const dueReminders = await prisma.$queryRawUnsafe<
+        Array<{
+          id: string;
+          userId: string;
+          title: string;
+          description: string | null;
+          date: Date;
+          category: string;
+          reminderMinutes: number;
+        }>
+      >(
+        `SELECT "id", "userId", "title", "description", "date", "category", "reminderMinutes"
+         FROM "CalendarEvent"
+         WHERE "hasTime" = true
+           AND "isReminded" = false
+           AND "isCompleted" = false
+           AND "remindAt" <= $1`,
+        now
+      );
 
       for (const ev of dueReminders) {
         // Mark as reminded first to avoid duplicate dispatch

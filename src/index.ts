@@ -12,6 +12,8 @@ import { SocketService } from './services/socket.service';
 import { SchedulerService } from './services/scheduler.service';
 import { EmailService } from './services/email.service';
 import { checkDatabaseConnection, prisma } from './database/prisma';
+import { requireAuth } from './middlewares/auth.middleware';
+import { NotificationController } from './controllers/notification.controller';
 
 export const app = express();
 export const server = http.createServer(app);
@@ -68,6 +70,11 @@ app.get('/health', (_req, res) => {
 
 // Mount REST API with global rate limiter
 app.use('/api/v1', apiLimiter, apiRouter);
+
+// Direct Web Push subscribe/unsubscribe/test endpoints (cookie-authenticated)
+app.post('/api/push/subscribe', apiLimiter, requireAuth, NotificationController.subscribePush);
+app.post('/api/push/unsubscribe', apiLimiter, requireAuth, NotificationController.unsubscribePush);
+app.post('/api/push/test', apiLimiter, requireAuth, NotificationController.sendTestPush);
 
 // 404 handler for undefined endpoints
 app.use((req, res) => {

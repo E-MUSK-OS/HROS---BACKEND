@@ -81,6 +81,12 @@ export const PERMISSION_CATALOG: readonly PermissionDefinition[] = [
     category: 'Operations',
   },
   {
+    key: 'view_all_reports',
+    label: 'View All Users Reports',
+    description: 'View submitted task reports across all workspace team members and departments.',
+    category: 'Operations',
+  },
+  {
     key: 'view_analytics',
     label: 'View Analytics & Reports',
     description: 'Access the team analytics dashboard and performance metrics.',

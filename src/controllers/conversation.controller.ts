@@ -635,54 +635,56 @@ export class ConversationController {
 
       const snippet = (cleanContent || 'Sent an attachment').substring(0, 100);
 
-      for (const m of otherMembers) {
-        // Direct socket delivery to recipient's private user channel
-        SocketService.notifyUser(m.userId, 'new_message', message);
+      await Promise.all(
+        otherMembers.map((m) => {
+          // Direct socket delivery to recipient's private user channel
+          SocketService.notifyUser(m.userId, 'new_message', message);
 
-        const isReplyingToThisMember =
-          originalReplyMessage &&
-          originalReplyMessage.senderId === m.userId &&
-          originalReplyMessage.senderId !== userId;
+          const isReplyingToThisMember =
+            originalReplyMessage &&
+            originalReplyMessage.senderId === m.userId &&
+            originalReplyMessage.senderId !== userId;
 
-        const notifTitle = isReplyingToThisMember
-          ? `💬 ${req.user!.fullName} replied to your message`
-          : `💬 ${req.user!.fullName}`;
+          const notifTitle = isReplyingToThisMember
+            ? `💬 ${req.user!.fullName} replied to your message`
+            : `💬 ${req.user!.fullName}`;
 
-        const notifMessage = isReplyingToThisMember
-          ? `"${(originalReplyMessage.content || 'attachment').substring(0, 30)}..." -> ${snippet}`
-          : snippet;
+          const notifMessage = isReplyingToThisMember
+            ? `"${(originalReplyMessage.content || 'attachment').substring(0, 30)}..." -> ${snippet}`
+            : snippet;
 
-        SocketService.notifyUser(m.userId, 'chat_notification', {
-          conversationId: id,
-          messageId: message.id,
-          senderId: userId,
-          senderName: req.user!.fullName,
-          senderAvatarUrl: message.sender?.avatarUrl || null,
-          snippet: notifMessage,
-          isReply: isReplyingToThisMember,
-        });
-
-        // Persist in-app notification, deliver Web Push, and sync unread counter
-        await NotificationService.create({
-          userId: m.userId,
-          actorId: userId,
-          title: notifTitle,
-          message: notifMessage,
-          type: NotificationType.CHAT_MESSAGE,
-          link: `/chat?c=${id}`,
-          priority: 'NORMAL',
-          metadata: {
+          SocketService.notifyUser(m.userId, 'chat_notification', {
             conversationId: id,
             messageId: message.id,
             senderId: userId,
             senderName: req.user!.fullName,
             senderAvatarUrl: message.sender?.avatarUrl || null,
-            replyToId: validReplyToId,
-          },
-        }).catch((err) => {
-          console.warn('[SendMessage] NotificationService.create error:', err);
-        });
-      }
+            snippet: notifMessage,
+            isReply: isReplyingToThisMember,
+          });
+
+          // Persist in-app notification, deliver Web Push, and sync unread counter
+          return NotificationService.create({
+            userId: m.userId,
+            actorId: userId,
+            title: notifTitle,
+            message: notifMessage,
+            type: NotificationType.CHAT_MESSAGE,
+            link: `/chat?c=${id}`,
+            priority: 'NORMAL',
+            metadata: {
+              conversationId: id,
+              messageId: message.id,
+              senderId: userId,
+              senderName: req.user!.fullName,
+              senderAvatarUrl: message.sender?.avatarUrl || null,
+              replyToId: validReplyToId,
+            },
+          }).catch((err) => {
+            console.warn('[SendMessage] NotificationService.create error:', err);
+          });
+        })
+      );
 
       res.status(201).json({
         success: true,
@@ -1742,8 +1744,8 @@ export class ConversationController {
       const user1 = allowedUsers.find((u) => u.id === user1Id)!;
       const user2 = allowedUsers.find((u) => u.id === user2Id)!;
 
-      // Find the direct conversation between user1 and user2
-      const conversation = await prisma.conversation.findFirst({
+      // Find all direct conversations between user1 and user2 (in case multiple exist)
+      const directConversations = await prisma.conversation.findMany({
         where: {
           type: ConversationType.DIRECT,
           AND: [
@@ -1767,8 +1769,17 @@ export class ConversationController {
               },
             },
           },
+          _count: {
+            select: { messages: true },
+          },
         },
+        orderBy: { updatedAt: 'desc' },
       });
+
+      // Prefer the conversation that actually has messages; otherwise fall back to the most recent
+      const conversation =
+        directConversations.find((c) => c._count.messages > 0) || directConversations[0] || null;
+      const conversationIds = directConversations.map((c) => c.id);
 
       if (!conversation) {
         res.json({
@@ -1784,11 +1795,11 @@ export class ConversationController {
         return;
       }
 
-      // Fetch all messages in ascending order
+      // Fetch all messages in ascending order across any direct thread between these two users
       // (WITHOUT modifying read receipts, seen status, or broadcasting any Socket events!)
       const messages = await db.message.findMany({
         where: {
-          conversationId: conversation.id,
+          conversationId: conversationIds.length > 1 ? { in: conversationIds } : conversation.id,
         },
         include: {
           sender: {
