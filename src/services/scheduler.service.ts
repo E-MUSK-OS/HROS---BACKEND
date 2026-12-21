@@ -5,6 +5,7 @@ import { SocketService } from './socket.service';
 import { NotificationService } from './notification.service';
 import { config } from '../config';
 import { ensureCalendarSchema } from '../database/ensureCalendarSchema';
+import { TaskBoardController } from '../controllers/taskBoard.controller';
 
 export class SchedulerService {
   static init(): void {
@@ -16,9 +17,10 @@ export class SchedulerService {
       await this.publishScheduledAnnouncements();
     });
 
-    // Every minute: Check and trigger personal calendar reminders
+    // Every minute: Check and trigger personal calendar reminders & Task Board reminders
     cron.schedule('* * * * *', async () => {
       await this.checkDueReminders();
+      await TaskBoardController.checkRemindersAndOverdue();
     });
 
     // Every hour: Check upcoming deadlines, expire pending invitations, and evaluate daily birthdays

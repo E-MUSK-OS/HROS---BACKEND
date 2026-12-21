@@ -70,6 +70,9 @@ const upload = multer({
 // Upload authenticated
 router.post('/', requireAuth, upload.single('file'), UploadController.uploadFile);
 
+// Proxy Cloudinary / workspace files with proper Content-Type & inline/attachment disposition
+router.get('/proxy', requireAuth, UploadController.proxyFile);
+
 // Authenticated file streaming
 router.get('/:fileKey', requireAuth, UploadController.serveFile);
 

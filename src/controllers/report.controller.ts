@@ -3,6 +3,7 @@ import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationService } from '../services/notification.service';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 import { ReportStatus, TaskStatus, TaskPriority, Role, NotificationType, AccountStatus } from '@prisma/client';
 import { getUserSupervisorMap } from '../database/ensureSupervisorSchema';
 
@@ -424,21 +425,44 @@ export class ReportController {
       const search = rawSearch && rawSearch !== 'undefined' ? rawSearch.trim() : '';
       const department = req.query.department as string | undefined;
 
+      await ensureTaskBoardSchema();
+      const callerAssignedTbRows = !user.isSuperAdmin
+        ? await prisma.$queryRawUnsafe<any[]>(
+            `SELECT DISTINCT i."assigneeId"
+             FROM "TaskBoardItem" i
+             JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+             WHERE t."assignerId" = $1 AND i."assigneeId" IS NOT NULL`,
+            user.userId
+          )
+        : [];
+      const tbAssigneeIdsForCaller = callerAssignedTbRows.map((r: any) => r.assigneeId).filter(Boolean);
+
       const andConditions: any[] = [
         { status: { not: AccountStatus.SUSPENDED } },
-        { role: Role.USER },
+        tbAssigneeIdsForCaller.length > 0
+          ? { OR: [{ role: Role.USER }, { id: { in: tbAssigneeIdsForCaller } }] }
+          : { role: Role.USER },
       ];
 
       if (!user.isSuperAdmin) {
         const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
-          andConditions.push({ adminId: user.userId });
+          andConditions.push(
+            tbAssigneeIdsForCaller.length > 0
+              ? { OR: [{ adminId: user.userId }, { id: { in: tbAssigneeIdsForCaller } }] }
+              : { adminId: user.userId }
+          );
         } else if (canViewAllReports) {
-          andConditions.push({ adminId: user.adminId });
+          andConditions.push(
+            tbAssigneeIdsForCaller.length > 0
+              ? { OR: [{ adminId: user.adminId }, { id: { in: tbAssigneeIdsForCaller } }] }
+              : { adminId: user.adminId }
+          );
         } else if (user.isSupervisor && user.department && user.adminId) {
           andConditions.push({
             OR: [
               { id: user.userId },
+              ...(tbAssigneeIdsForCaller.length > 0 ? [{ id: { in: tbAssigneeIdsForCaller } }] : []),
               {
                 adminId: user.adminId,
                 department: { equals: user.department.trim(), mode: 'insensitive' },
@@ -446,7 +470,11 @@ export class ReportController {
             ],
           });
         } else {
-          andConditions.push({ id: user.userId });
+          andConditions.push(
+            tbAssigneeIdsForCaller.length > 0
+              ? { OR: [{ id: user.userId }, { id: { in: tbAssigneeIdsForCaller } }] }
+              : { id: user.userId }
+          );
         }
       } else {
         andConditions.push({ isSuperAdmin: false });
@@ -507,10 +535,43 @@ export class ReportController {
       });
 
       const userSupMap = await getUserSupervisorMap(rawUsers.map((u) => u.id));
+      const userIdsList = rawUsers.map((u) => u.id);
+      await ensureTaskBoardSchema();
+      const tbItemRows = userIdsList.length
+        ? await prisma.$queryRawUnsafe<any[]>(
+            `SELECT i."id", i."assigneeId", i."status"::text AS "status", i."isCompleted", t."dueAt", t."assignerId"
+             FROM "TaskBoardItem" i
+             JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+             WHERE i."assigneeId" = ANY($1::text[])
+             ${isCallerSupervisor ? 'AND t."assignerId" = $2' : ''}`,
+            ...(isCallerSupervisor ? [userIdsList, user.userId] : [userIdsList])
+          )
+        : [];
+
+      const tbByUser = new Map<string, any[]>();
+      for (const row of tbItemRows) {
+        if (!row.assigneeId) continue;
+        const arr = tbByUser.get(row.assigneeId) || [];
+        arr.push(row);
+        tbByUser.set(row.assigneeId, arr);
+      }
+
+      const tbReportCounts = userIdsList.length
+        ? await prisma.$queryRawUnsafe<any[]>(
+            `SELECT r."submitterId", COUNT(*)::int AS "cnt"
+             FROM "TaskBoardReport" r
+             WHERE r."submitterId" = ANY($1::text[])
+             GROUP BY r."submitterId"`,
+            userIdsList
+          )
+        : [];
+      const tbReportCountMap = new Map(tbReportCounts.map((r: any) => [r.submitterId, Number(r.cnt || 0)]));
+
       const now = new Date();
       const users = rawUsers.map((u) => {
         const tasks = u.assignedTasks || [];
-        const total = tasks.length;
+        const tbItems = tbByUser.get(u.id) || [];
+        const total = tasks.length + tbItems.length;
         let completed = 0;
         let inProgress = 0;
         let todo = 0;
@@ -541,6 +602,27 @@ export class ReportController {
           }
         }
 
+        for (const item of tbItems) {
+          const st = item.status || (item.isCompleted ? 'COMPLETED' : 'TO_DO');
+          if (st === 'COMPLETED') {
+            completed++;
+          } else if (st === 'IN_PROGRESS') {
+            inProgress++;
+          } else if (st === 'REVIEW') {
+            inReview++;
+          } else {
+            todo++;
+          }
+
+          if (st !== 'COMPLETED' && item.dueAt) {
+            if (new Date(item.dueAt) < now) {
+              overdue++;
+            } else {
+              due++;
+            }
+          }
+        }
+
         const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
 
         return {
@@ -555,7 +637,7 @@ export class ReportController {
           jobTitle: u.jobTitle,
           avatarUrl: u.avatarUrl,
           createdAt: u.createdAt,
-          reportCount: u._count.submittedReports,
+          reportCount: u._count.submittedReports + (tbReportCountMap.get(u.id) || 0),
           pendingReportCount: u.submittedReports.length,
           taskStats: {
             total,
@@ -618,17 +700,27 @@ export class ReportController {
         return;
       }
 
-      // Company & Supervisor department authorization check
+      // Company & Supervisor department authorization check (also allow if caller assigned a Task Board item to targetUser)
       if (!user.isSuperAdmin) {
+        await ensureTaskBoardSchema();
+        const assignedTbToTarget = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT 1 FROM "TaskBoardItem" i
+           JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+           WHERE t."assignerId" = $1 AND i."assigneeId" = $2
+           LIMIT 1`,
+          user.userId,
+          targetUser.id
+        );
+        const hasAssignedTbItem = assignedTbToTarget.length > 0;
         const canViewAllReports = Boolean(user.permissions?.includes('view_all_reports')) && Boolean(user.adminId);
         if (user.role === Role.ADMIN) {
-          const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId;
+          const belongs = targetUser.id === user.userId || targetUser.adminId === user.userId || hasAssignedTbItem;
           if (!belongs) {
             res.status(403).json({ success: false, error: { message: 'Access denied.' } });
             return;
           }
         } else if (canViewAllReports) {
-          const belongs = targetUser.id === user.userId || targetUser.adminId === user.adminId;
+          const belongs = targetUser.id === user.userId || targetUser.adminId === user.adminId || hasAssignedTbItem;
           if (!belongs) {
             res.status(403).json({ success: false, error: { message: 'Access denied.' } });
             return;
@@ -636,13 +728,14 @@ export class ReportController {
         } else if (user.isSupervisor && user.department && user.adminId) {
           const isSameDept =
             targetUser.id === user.userId ||
+            hasAssignedTbItem ||
             (targetUser.adminId === user.adminId &&
               (targetUser.department || '').trim().toLowerCase() === user.department.trim().toLowerCase());
           if (!isSameDept) {
             res.status(403).json({ success: false, error: { message: 'Access denied.' } });
             return;
           }
-        } else if (targetUser.id !== user.userId) {
+        } else if (targetUser.id !== user.userId && !hasAssignedTbItem) {
           res.status(403).json({ success: false, error: { message: 'Access denied.' } });
           return;
         }
@@ -712,14 +805,75 @@ export class ReportController {
         }),
       ]);
 
-      const creatorIds = Array.from(new Set(rawTasks.map((t) => t.creatorId).filter(Boolean)));
-      const creatorSupMap = await getUserSupervisorMap(creatorIds);
-      const allTasks = rawTasks.map((t) => ({
-        ...t,
-        creator: t.creator
-          ? { ...t.creator, isSupervisor: creatorSupMap.get(t.creator.id) ?? false }
-          : null,
-      }));
+      await ensureTaskBoardSchema();
+      const tbDetailRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT i."id" AS "itemId", i."text" AS "itemText", i."remark", i."description", i."status"::text AS "itemStatus",
+                i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt",
+                t."id" AS "taskBoardId", t."title" AS "taskTitle", t."priority"::text AS "priority",
+                t."dueAt", t."createdAt", t."assignerId"
+         FROM "TaskBoardItem" i
+         JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+         WHERE i."assigneeId" = $1
+         ORDER BY i."updatedAt" DESC`,
+        userId
+      );
+
+      const creatorIds = Array.from(
+        new Set([...rawTasks.map((t) => t.creatorId), ...tbDetailRows.map((r) => r.assignerId)].filter(Boolean))
+      );
+      const [creatorSupMap, tbCreators] = await Promise.all([
+        getUserSupervisorMap(creatorIds),
+        creatorIds.length
+          ? prisma.user.findMany({
+              where: { id: { in: creatorIds } },
+              select: { id: true, fullName: true, role: true },
+            })
+          : Promise.resolve([]),
+      ]);
+      const tbCreatorMap = new Map(tbCreators.map((c) => [c.id, c]));
+
+      const mapTbStatus = (s: string, done: boolean): TaskStatus => {
+        if (s === 'COMPLETED' || done) return TaskStatus.COMPLETED;
+        if (s === 'IN_PROGRESS') return TaskStatus.IN_PROGRESS;
+        if (s === 'REVIEW') return TaskStatus.IN_REVIEW;
+        return TaskStatus.TODO;
+      };
+
+      const mappedTbTasks = tbDetailRows.map((r) => {
+        const c = tbCreatorMap.get(r.assignerId) || null;
+        return {
+          id: r.taskBoardId,
+          taskBoardId: r.taskBoardId,
+          isTaskBoard: true,
+          title: `${r.taskTitle} — ${r.itemText}`,
+          description: r.remark || r.description || null,
+          status: mapTbStatus(r.itemStatus, r.isCompleted),
+          priority: r.priority,
+          progress: r.isCompleted ? 100 : 0,
+          startDate: r.createdAt,
+          dueDate: r.dueAt,
+          completedAt: r.completedAt,
+          createdAt: r.createdAt,
+          updatedAt: r.itemUpdatedAt || r.createdAt,
+          creatorId: r.assignerId,
+          creator: c ? { ...c, isSupervisor: creatorSupMap.get(c.id) ?? false } : null,
+          forwardHistory: null,
+          initialAssignee: null,
+          assignee: { id: targetUser.id, fullName: targetUser.fullName },
+          project: null,
+          attachments: [],
+        };
+      });
+
+      const allTasks = [
+        ...rawTasks.map((t) => ({
+          ...t,
+          creator: t.creator
+            ? { ...t.creator, isSupervisor: creatorSupMap.get(t.creator.id) ?? false }
+            : null,
+        })),
+        ...mappedTbTasks,
+      ];
 
       // Collect unique available dates (YYYY-MM-DD) for the Date dropdown filter
       const toDateKey = (val: Date | string | null | undefined): string | null => {
@@ -752,12 +906,56 @@ export class ReportController {
           )
         : allTasks;
 
-      const filteredReports = selectedDate
-        ? reports.filter((r) => toDateKey(r.createdAt) === selectedDate)
-        : reports;
+      const tbReportRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT r."id", r."taskId" AS "taskBoardId", r."submitterId", r."summary", r."attachments", r."createdAt",
+                t."title" AS "taskTitle", t."assignerId"
+         FROM "TaskBoardReport" r
+         JOIN "TaskBoardTask" t ON t."id" = r."taskId"
+         WHERE r."submitterId" = $1
+         ORDER BY r."createdAt" DESC`,
+        userId
+      );
 
-      const taskIdsForReassign = tasks.map((t) => t.id);
-      const reassignedTasks =
+      const mappedTbReports = tbReportRows.map((r: any) => {
+        const c = tbCreatorMap.get(r.assignerId) || null;
+        const rawAtts = Array.isArray(r.attachments) ? r.attachments : [];
+        return {
+          id: r.id,
+          isTaskBoardReport: true,
+          title: `Task Board Report: ${r.taskTitle}`,
+          content: r.summary,
+          status: ReportStatus.SUBMITTED,
+          createdAt: r.createdAt,
+          updatedAt: r.createdAt,
+          submitterId: targetUser.id,
+          submitter: { id: targetUser.id, fullName: targetUser.fullName, userCode: targetUser.userCode },
+          taskId: r.taskBoardId,
+          task: {
+            id: r.taskBoardId,
+            title: r.taskTitle,
+            creatorId: r.assignerId,
+            creator: c,
+            project: null,
+          },
+          reviewer: null,
+          evidence: rawAtts.map((a: any, idx: number) => ({
+            id: `${r.id}-att-${idx}`,
+            fileUrl: a.fileUrl,
+            fileName: a.fileName || 'Attachment',
+            fileSize: a.fileSize || 0,
+            mimeType: a.mimeType || 'application/octet-stream',
+          })),
+        };
+      });
+
+      const allCombinedReports = [...reports, ...mappedTbReports];
+
+      const filteredReports = selectedDate
+        ? allCombinedReports.filter((r) => toDateKey(r.createdAt) === selectedDate)
+        : allCombinedReports;
+
+      const taskIdsForReassign = tasks.filter((t: any) => !t.isTaskBoard).map((t) => t.id);
+      const legacyReassigned =
         taskIdsForReassign.length > 0
           ? await prisma.taskActivity.count({
               where: {
@@ -766,12 +964,17 @@ export class ReportController {
               },
             })
           : 0;
+      const tbReassigned = tbDetailRows.filter((r) => r.itemStatus === 'REASSIGNED').length;
+      const reassignedTasks = legacyReassigned + tbReassigned;
 
       // Fetch all reports across every task this user is assigned to or contributed to (visible to both Admin & Supervisor; review button stays restricted to task assignor)
       const relatedTaskIds = Array.from(
-        new Set([...tasks.map((t) => t.id), ...reports.map((r) => r.taskId).filter(Boolean)])
+        new Set([
+          ...tasks.filter((t: any) => !t.isTaskBoard).map((t) => t.id),
+          ...reports.map((r) => r.taskId).filter(Boolean),
+        ])
       );
-      const allTaskReports =
+      const legacyTaskReports =
         relatedTaskIds.length > 0
           ? await prisma.report.findMany({
               where: {
@@ -801,6 +1004,8 @@ export class ReportController {
               orderBy: { createdAt: 'asc' },
             })
           : [];
+
+      const allTaskReports = [...legacyTaskReports, ...mappedTbReports];
 
       const now = new Date();
       const startOfDay = new Date(now);

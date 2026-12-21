@@ -1,0 +1,18 @@
+import { Router } from 'express';
+import { requireAuth } from '../middlewares/auth.middleware';
+import { TaskBoardController } from '../controllers/taskBoard.controller';
+
+const router = Router();
+
+router.use(requireAuth);
+
+router.get('/titles', TaskBoardController.listTitles);
+router.get('/assignees', TaskBoardController.listAssignees);
+router.get('/tasks', TaskBoardController.listTasks);
+router.get('/tasks/:id', TaskBoardController.getTask);
+router.post('/tasks', TaskBoardController.createTask);
+router.post('/tasks/:id/reports', TaskBoardController.submitReport);
+router.patch('/tasks/:id', TaskBoardController.updateTask);
+router.delete('/tasks/:id', TaskBoardController.deleteTask);
+
+export default router;

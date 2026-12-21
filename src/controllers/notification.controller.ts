@@ -82,7 +82,14 @@ export class NotificationController {
       }
       announcementAnd.push({ reads: { none: { userId } } });
 
-      const [groupedNotifs, unreadAnnouncements, unreadChatsRaw, pendingApprovals, activeTodayReminders] = await Promise.all([
+      const [
+        groupedNotifs,
+        unreadAnnouncements,
+        unreadChatsRaw,
+        pendingApprovals,
+        activeTodayReminders,
+        unreadTaskBoard,
+      ] = await Promise.all([
         prisma.notification.groupBy({
           by: ['type'],
           where: unreadWhere,
@@ -106,6 +113,22 @@ export class NotificationController {
             })
           : Promise.resolve(0),
         CalendarController.countActiveTodayReminders(userId).catch(() => 0),
+        prisma.notification.count({
+          where: {
+            userId,
+            isRead: false,
+            link: { startsWith: '/task-board' },
+            type: {
+              in: [
+                'TASK_ASSIGNED',
+                'TASK_REASSIGNED',
+                'DEADLINE_UPCOMING',
+                'TASK_OVERDUE',
+                'TASK_STATUS_CHANGED',
+              ],
+            },
+          },
+        }),
       ]);
 
       const typeCounts = new Map<string, number>();
@@ -118,13 +141,14 @@ export class NotificationController {
 
       const sumTypes = (types: string[]) => types.reduce((acc, t) => acc + (typeCounts.get(t) || 0), 0);
 
-      const unreadTasks = sumTypes([
+      const rawUnreadTasks = sumTypes([
         'TASK_ASSIGNED',
         'TASK_REASSIGNED',
         'DEADLINE_UPCOMING',
         'TASK_OVERDUE',
         'TASK_STATUS_CHANGED',
       ]);
+      const unreadTasks = Math.max(0, rawUnreadTasks - unreadTaskBoard);
       const unreadReports = sumTypes([
         'REPORT_SUBMITTED',
         'REPORT_APPROVED',
@@ -143,6 +167,7 @@ export class NotificationController {
           unreadAnnouncements,
           unreadChats,
           unreadTasks,
+          unreadTaskBoard,
           unreadReports,
           unreadLeaves,
           unreadCalendar,
@@ -304,6 +329,13 @@ export class NotificationController {
           NotificationType.TASK_OVERDUE,
           NotificationType.TASK_STATUS_CHANGED,
         ],
+        task_board: [
+          NotificationType.TASK_ASSIGNED,
+          NotificationType.TASK_REASSIGNED,
+          NotificationType.DEADLINE_UPCOMING,
+          NotificationType.TASK_OVERDUE,
+          NotificationType.TASK_STATUS_CHANGED,
+        ],
         reports: [
           NotificationType.REPORT_SUBMITTED,
           NotificationType.REPORT_APPROVED,
@@ -327,6 +359,11 @@ export class NotificationController {
           userId,
           isRead: false,
           ...(targetTypes ? { type: { in: targetTypes } } : {}),
+          ...(category === 'task_board'
+            ? { link: { startsWith: '/task-board' } }
+            : category === 'tasks'
+            ? { NOT: { link: { startsWith: '/task-board' } } }
+            : {}),
         },
         data: {
           isRead: true,

@@ -802,4 +802,125 @@ model AttendanceRecord {
   @@index([deviceEmployeeId])
 }
 
+enum TaskBoardStatus {
+  TO_DO
+  IN_PROGRESS
+  REVIEW
+  REASSIGNED
+  COMPLETED
+}
+
+enum TaskBoardPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+model TaskBoardTitle {
+  id              String          @id @default(uuid())
+  workspaceId     String
+  title           String
+  normalizedTitle String
+  createdById     String
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  tasks           TaskBoardTask[]
+
+  @@unique([workspaceId, normalizedTitle])
+  @@index([workspaceId])
+}
+
+model TaskBoardTask {
+  id                  String                 @id @default(uuid())
+  workspaceId         String
+  titleId             String
+  title               String
+  priority            TaskBoardPriority      @default(MEDIUM)
+  status              TaskBoardStatus        @default(TO_DO)
+  dueAt               DateTime
+  assignerId          String
+  assigneeId          String
+  reassignCount       Int                    @default(0)
+  lastReassignNote    String?
+  manualStatusSetById String?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+  titleRef            TaskBoardTitle         @relation(fields: [titleId], references: [id], onDelete: Cascade)
+  items               TaskBoardItem[]
+  history             TaskBoardHistory[]
+  reminderLogs        TaskBoardReminderLog[]
+  reports             TaskBoardReport[]
+
+  @@index([workspaceId])
+  @@index([assignerId])
+  @@index([assigneeId])
+  @@index([status])
+  @@index([dueAt])
+}
+
+model TaskBoardItem {
+  id            String          @id @default(uuid())
+  taskId        String
+  text          String
+  description   String?
+  remark        String?
+  assigneeId    String?
+  status        TaskBoardStatus @default(TO_DO)
+  reassignNote  String?
+  isCompleted   Boolean         @default(false)
+  isHighlighted Boolean         @default(false)
+  position      Int             @default(0)
+  completedAt   DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  task          TaskBoardTask   @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@index([assigneeId])
+}
+
+model TaskBoardHistory {
+  id             String        @id @default(uuid())
+  taskId         String
+  actorId        String
+  action         String
+  note           String?
+  changedItems   Json?
+  fromStatus     String?
+  toStatus       String?
+  fromAssigneeId String?
+  toAssigneeId   String?
+  createdAt      DateTime      @default(now())
+  task           TaskBoardTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+}
+
+model TaskBoardReminderLog {
+  id            String        @id @default(uuid())
+  taskId        String
+  assigneeId    String
+  dueAtSnapshot DateTime
+  reminderKey   String
+  sentAt        DateTime      @default(now())
+  task          TaskBoardTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, assigneeId, dueAtSnapshot, reminderKey])
+  @@index([taskId])
+}
+
+model TaskBoardReport {
+  id          String        @id @default(uuid())
+  taskId      String
+  submitterId String
+  summary     String
+  attachments Json?
+  createdAt   DateTime      @default(now())
+  task        TaskBoardTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@index([submitterId])
+}
+
 

@@ -1,0 +1,1431 @@
+import { Request, Response } from 'express';
+import crypto from 'crypto';
+import { NotificationType } from '@prisma/client';
+import { prisma } from '../database/prisma';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
+import { NotificationService } from '../services/notification.service';
+import { SocketService } from '../services/socket.service';
+
+type TaskBoardStatus = 'TO_DO' | 'IN_PROGRESS' | 'REVIEW' | 'REASSIGNED' | 'COMPLETED';
+type TaskBoardPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
+
+const VALID_STATUSES: TaskBoardStatus[] = ['TO_DO', 'IN_PROGRESS', 'REVIEW', 'REASSIGNED', 'COMPLETED'];
+const VALID_PRIORITIES: TaskBoardPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
+
+const TASK_COLS = `"id", "workspaceId", "titleId", "title", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assignerId", "assigneeId", "reassignCount", "lastReassignNote", "manualStatusSetById", "createdAt", "updatedAt"`;
+const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "createdAt", "updatedAt"`;
+const HISTORY_COLS = `"id", "taskId", "actorId", "action", "note", "changedItems", "fromStatus", "toStatus", "fromAssigneeId", "toAssigneeId", "createdAt"`;
+
+function computeTaskStatusFromItems(items: Array<{ status?: string; isCompleted?: boolean }>): TaskBoardStatus {
+  if (!items || items.length === 0) return 'TO_DO';
+  const statuses = items.map((it) => it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+  if (statuses.some((s) => s === 'REASSIGNED')) return 'REASSIGNED';
+  if (statuses.every((s) => s === 'COMPLETED')) return 'COMPLETED';
+  if (statuses.every((s) => s === 'REVIEW' || s === 'COMPLETED')) return 'REVIEW';
+  if (statuses.every((s) => s === 'TO_DO')) return 'TO_DO';
+  return 'IN_PROGRESS';
+}
+
+interface WorkspaceContext {
+  userId: string;
+  workspaceId: string;
+  role: string;
+  isSupervisor: boolean;
+}
+
+function normalizeTitle(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function cleanTitleText(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ');
+}
+
+function getWorkspaceContext(req: Request, res: Response): WorkspaceContext | null {
+  if (!req.user) {
+    res.status(401).json({ success: false, message: 'Authentication required' });
+    return null;
+  }
+  if (req.user.isSuperAdmin) {
+    res.status(403).json({ success: false, message: 'Master Admin does not have access to Task Board' });
+    return null;
+  }
+  const workspaceId = req.user.role === 'ADMIN' ? req.user.userId : req.user.adminId;
+  if (!workspaceId) {
+    res.status(403).json({ success: false, message: 'Workspace context not found' });
+    return null;
+  }
+  return {
+    userId: req.user.userId,
+    workspaceId,
+    role: req.user.role,
+    isSupervisor: Boolean(req.user.isSupervisor),
+  };
+}
+
+async function verifyWorkspaceMember(userId: string, workspaceId: string) {
+  const user = await prisma.user.findFirst({
+    where: {
+      id: userId,
+      status: 'ACTIVE',
+      isSuperAdmin: false,
+      OR: [{ id: workspaceId }, { adminId: workspaceId }],
+    },
+    select: { id: true, fullName: true, email: true, role: true, isSupervisor: true },
+  });
+  return user;
+}
+
+async function hydrateTasks(taskRows: any[]) {
+  if (taskRows.length === 0) return [];
+  const taskIds = taskRows.map((t) => t.id);
+
+  const items = await prisma.$queryRawUnsafe<any[]>(
+    `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = ANY($1::text[]) ORDER BY "position" ASC, "createdAt" ASC`,
+    taskIds
+  );
+
+  const userIds = Array.from(
+    new Set(
+      [
+        ...taskRows.flatMap((t) => [t.assignerId, t.assigneeId]),
+        ...items.map((it) => it.assigneeId),
+      ].filter(Boolean)
+    )
+  );
+
+  const users = userIds.length
+    ? await prisma.user.findMany({
+        where: { id: { in: userIds } },
+        select: { id: true, fullName: true, email: true, role: true, isSupervisor: true },
+      })
+    : [];
+
+  const userMap = new Map(users.map((u: any) => [u.id, { ...u, name: u.fullName }]));
+  const itemsMap = new Map<string, any[]>();
+  for (const item of items) {
+    const arr = itemsMap.get(item.taskId) || [];
+    arr.push({
+      ...item,
+      assignee: item.assigneeId ? userMap.get(item.assigneeId) || null : null,
+    });
+    itemsMap.set(item.taskId, arr);
+  }
+
+  return taskRows.map((t) => {
+    const taskItems = itemsMap.get(t.id) || [];
+    const distinctAssigneesMap = new Map<string, any>();
+    for (const it of taskItems) {
+      if (it.assignee) distinctAssigneesMap.set(it.assignee.id, it.assignee);
+    }
+    if (distinctAssigneesMap.size === 0 && t.assigneeId && userMap.has(t.assigneeId)) {
+      distinctAssigneesMap.set(t.assigneeId, userMap.get(t.assigneeId));
+    }
+
+    return {
+      ...t,
+      assigner: userMap.get(t.assignerId) || null,
+      assignee: userMap.get(t.assigneeId) || null,
+      assignees: Array.from(distinctAssigneesMap.values()),
+      items: taskItems,
+    };
+  });
+}
+
+async function sendTaskNotification(params: {
+  recipientId: string;
+  actorId: string;
+  title: string;
+  message: string;
+  type?: NotificationType;
+  taskId: string;
+  priority?: TaskBoardPriority;
+}) {
+  if (!params.recipientId || params.recipientId === params.actorId) return;
+  const notifPriority =
+    params.priority === 'URGENT'
+      ? 'URGENT'
+      : params.priority === 'HIGH'
+      ? 'HIGH'
+      : 'NORMAL';
+
+  await NotificationService.create({
+    userId: params.recipientId,
+    actorId: params.actorId,
+    title: params.title,
+    message: params.message,
+    type: params.type || NotificationType.TASK_STATUS_CHANGED,
+    link: `/task-board/${params.taskId}`,
+    priority: notifPriority as any,
+    metadata: { taskBoardTaskId: params.taskId },
+  });
+}
+
+export class TaskBoardController {
+  static async listTitles(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const q = typeof req.query.q === 'string' ? normalizeTitle(req.query.q) : '';
+      const rows = q
+        ? await prisma.$queryRawUnsafe<any[]>(
+            `SELECT "id", "title", "normalizedTitle", "createdAt"
+             FROM "TaskBoardTitle"
+             WHERE "workspaceId" = $1 AND "normalizedTitle" LIKE $2
+             ORDER BY "title" ASC
+             LIMIT 50`,
+            ctx.workspaceId,
+            `%${q}%`
+          )
+        : await prisma.$queryRawUnsafe<any[]>(
+            `SELECT "id", "title", "normalizedTitle", "createdAt"
+             FROM "TaskBoardTitle"
+             WHERE "workspaceId" = $1
+             ORDER BY "title" ASC
+             LIMIT 100`,
+            ctx.workspaceId
+          );
+
+      return res.json({ success: true, data: rows });
+    } catch (error) {
+      console.error('[TaskBoardController.listTitles] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to load task titles' });
+    }
+  }
+
+  static async listAssignees(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+
+      const users = await prisma.user.findMany({
+        where: {
+          id: { not: ctx.userId },
+          status: 'ACTIVE',
+          isSuperAdmin: false,
+          OR: [{ id: ctx.workspaceId }, { adminId: ctx.workspaceId }],
+        },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          role: true,
+          isSupervisor: true,
+          department: true,
+        },
+        orderBy: { fullName: 'asc' },
+      });
+
+      return res.json({
+        success: true,
+        data: users.map((u: any) => ({ ...u, name: u.fullName })),
+      });
+    } catch (error) {
+      console.error('[TaskBoardController.listAssignees] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to load workspace members' });
+    }
+  }
+
+  static async listTasks(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const tab = typeof req.query.tab === 'string' ? req.query.tab : 'assigned';
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status : '';
+      const priorityFilter = typeof req.query.priority === 'string' ? req.query.priority : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+      if (tab === 'all' && ctx.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, message: 'Only Admin can view all workspace tasks' });
+      }
+
+      const conditions: string[] = [`"workspaceId" = $1`];
+      const params: any[] = [ctx.workspaceId];
+      let idx = 2;
+
+      if (tab === 'assigned') {
+        conditions.push(
+          `("assigneeId" = $${idx} OR EXISTS (SELECT 1 FROM "TaskBoardItem" i WHERE i."taskId" = "TaskBoardTask"."id" AND i."assigneeId" = $${idx}))`
+        );
+        params.push(ctx.userId);
+        idx++;
+      } else if (tab === 'created') {
+        conditions.push(`"assignerId" = $${idx++}`);
+        params.push(ctx.userId);
+      } else if (tab === 'reassigned') {
+        conditions.push(`("reassignCount" > 0 OR "status" = 'REASSIGNED')`);
+        if (ctx.role !== 'ADMIN') {
+          conditions.push(
+            `("assignerId" = $${idx} OR "assigneeId" = $${idx} OR EXISTS (SELECT 1 FROM "TaskBoardItem" i WHERE i."taskId" = "TaskBoardTask"."id" AND i."assigneeId" = $${idx}))`
+          );
+          params.push(ctx.userId);
+          idx++;
+        }
+      }
+
+      if (statusFilter && VALID_STATUSES.includes(statusFilter as TaskBoardStatus)) {
+        conditions.push(`"status" = $${idx++}::"TaskBoardStatus"`);
+        params.push(statusFilter);
+      }
+
+      if (priorityFilter && VALID_PRIORITIES.includes(priorityFilter as TaskBoardPriority)) {
+        conditions.push(`"priority" = $${idx++}::"TaskBoardPriority"`);
+        params.push(priorityFilter);
+      }
+
+      if (q) {
+        conditions.push(`LOWER("title") LIKE $${idx++}`);
+        params.push(`%${q}%`);
+      }
+
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask"
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY "dueAt" ASC, "updatedAt" DESC`,
+        ...params
+      );
+
+      const hydrated = await hydrateTasks(rows);
+      return res.json({ success: true, data: hydrated });
+    } catch (error) {
+      console.error('[TaskBoardController.listTasks] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to load Task Board tasks' });
+    }
+  }
+
+  static async getTask(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Task not found' });
+      }
+
+      const task = rows[0];
+      const [hydrated] = await hydrateTasks([task]);
+      const isItemAssignee = (hydrated.items || []).some((it: any) => it.assigneeId === ctx.userId);
+      if (
+        task.assignerId !== ctx.userId &&
+        task.assigneeId !== ctx.userId &&
+        !isItemAssignee &&
+        ctx.role !== 'ADMIN'
+      ) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+      const historyRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${HISTORY_COLS} FROM "TaskBoardHistory" WHERE "taskId" = $1 ORDER BY "createdAt" DESC`,
+        id
+      );
+      const reportRows =
+        task.assignerId === ctx.userId
+          ? await prisma.$queryRawUnsafe<any[]>(
+              `SELECT "id", "taskId", "submitterId", "summary", "attachments", "createdAt"
+               FROM "TaskBoardReport" WHERE "taskId" = $1 ORDER BY "createdAt" DESC`,
+              id
+            )
+          : await prisma.$queryRawUnsafe<any[]>(
+              `SELECT "id", "taskId", "submitterId", "summary", "attachments", "createdAt"
+               FROM "TaskBoardReport" WHERE "taskId" = $1 AND "submitterId" = $2 ORDER BY "createdAt" DESC`,
+              id,
+              ctx.userId
+            );
+
+      const actorIds = Array.from(
+        new Set([...historyRows.map((h: any) => h.actorId), ...reportRows.map((r: any) => r.submitterId)].filter(Boolean))
+      );
+      const actors = actorIds.length
+        ? await prisma.user.findMany({
+            where: { id: { in: actorIds } },
+            select: { id: true, fullName: true, role: true, isSupervisor: true },
+          })
+        : [];
+      const actorMap = new Map(actors.map((a: any) => [a.id, { ...a, name: a.fullName }]));
+
+      return res.json({
+        success: true,
+        data: {
+          ...hydrated,
+          history: historyRows.map((h: any) => ({
+            ...h,
+            actor: actorMap.get(h.actorId) || null,
+          })),
+          reports: reportRows.map((r: any) => ({
+            ...r,
+            submitter: actorMap.get(r.submitterId) || null,
+          })),
+        },
+      });
+    } catch (error) {
+      console.error('[TaskBoardController.getTask] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to fetch task details' });
+    }
+  }
+
+  static async createTask(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const { title, priority, dueAt, assigneeId, items } = req.body || {};
+
+      if (!title || typeof title !== 'string' || !title.trim()) {
+        return res.status(400).json({ success: false, error: { message: 'Task title is required' } });
+      }
+      if (!priority || !VALID_PRIORITIES.includes(priority)) {
+        return res.status(400).json({ success: false, error: { message: 'Valid priority is required' } });
+      }
+      if (!dueAt) {
+        return res.status(400).json({ success: false, error: { message: 'Due date and time are required' } });
+      }
+      const parsedDueAt = new Date(dueAt);
+      if (isNaN(parsedDueAt.getTime()) || parsedDueAt.getTime() <= Date.now()) {
+        return res.status(400).json({ success: false, error: { message: 'Due date and time must be in the future' } });
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ success: false, error: { message: 'At least one checklist item is required' } });
+      }
+
+      const cleanItems: Array<{ text: string; remark: string | null; assigneeId: string }> = [];
+      for (const rawItem of items) {
+        const text = typeof rawItem === 'string' ? rawItem.trim() : String(rawItem?.text || '').trim();
+        const remarkRaw =
+          typeof rawItem === 'object' ? rawItem?.remark ?? rawItem?.description : null;
+        const remark = typeof remarkRaw === 'string' && remarkRaw.trim() ? remarkRaw.trim() : null;
+        const itemAssigneeId =
+          typeof rawItem === 'object' && typeof rawItem?.assigneeId === 'string' && rawItem.assigneeId.trim()
+            ? rawItem.assigneeId.trim()
+            : typeof assigneeId === 'string'
+            ? assigneeId.trim()
+            : '';
+
+        if (!text) {
+          return res.status(400).json({ success: false, error: { message: 'Every checklist item must have text' } });
+        }
+        if (!itemAssigneeId) {
+          return res.status(400).json({ success: false, error: { message: `Please select an assignee for "${text}"` } });
+        }
+        cleanItems.push({ text, remark, assigneeId: itemAssigneeId });
+      }
+
+      // Verify all distinct assignees belong to this workspace (and none is Master Admin)
+      const uniqueAssigneeIds = Array.from(new Set(cleanItems.map((it) => it.assigneeId)));
+      for (const aId of uniqueAssigneeIds) {
+        const member = await verifyWorkspaceMember(aId, ctx.workspaceId);
+        if (!member) {
+          return res.status(400).json({
+            success: false,
+            error: { message: 'All assignees must be active members of your workspace' },
+          });
+        }
+      }
+
+      const normalized = normalizeTitle(title);
+      const cleaned = cleanTitleText(title);
+      const titleId = crypto.randomUUID();
+
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TaskBoardTitle" ("id", "workspaceId", "title", "normalizedTitle", "createdById")
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT ("workspaceId", "normalizedTitle") DO NOTHING`,
+        titleId,
+        ctx.workspaceId,
+        cleaned,
+        normalized,
+        ctx.userId
+      );
+
+      const titleRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "title" FROM "TaskBoardTitle" WHERE "workspaceId" = $1 AND "normalizedTitle" = $2`,
+        ctx.workspaceId,
+        normalized
+      );
+      const canonicalTitle = titleRows[0];
+
+      const primaryAssigneeId = cleanItems[0].assigneeId;
+      const taskId = crypto.randomUUID();
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TaskBoardTask"
+          ("id", "workspaceId", "titleId", "title", "priority", "status", "dueAt", "assignerId", "assigneeId")
+         VALUES ($1, $2, $3, $4, $5::"TaskBoardPriority", 'TO_DO'::"TaskBoardStatus", $6, $7, $8)`,
+        taskId,
+        ctx.workspaceId,
+        canonicalTitle.id,
+        canonicalTitle.title,
+        priority,
+        parsedDueAt,
+        ctx.userId,
+        primaryAssigneeId
+      );
+
+      for (let i = 0; i < cleanItems.length; i++) {
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO "TaskBoardItem"
+            ("id", "taskId", "text", "description", "remark", "assigneeId", "status", "isCompleted", "isHighlighted", "position")
+           VALUES ($1, $2, $3, $4, $4, $5, 'TO_DO'::"TaskBoardStatus", false, false, $6)`,
+          crypto.randomUUID(),
+          taskId,
+          cleanItems[i].text,
+          cleanItems[i].remark,
+          cleanItems[i].assigneeId,
+          i
+        );
+      }
+
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TaskBoardHistory" ("id", "taskId", "actorId", "action", "toStatus", "toAssigneeId", "changedItems")
+         VALUES ($1, $2, $3, 'CREATED', 'TO_DO', $4, $5::jsonb)`,
+        crypto.randomUUID(),
+        taskId,
+        ctx.userId,
+        primaryAssigneeId,
+        JSON.stringify({ addedItems: cleanItems })
+      );
+
+      // Combine notifications per distinct assignee (never notify creator)
+      const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
+      const actorName = actor?.fullName || 'A teammate';
+      const itemsByAssignee = new Map<string, typeof cleanItems>();
+      for (const it of cleanItems) {
+        const list = itemsByAssignee.get(it.assigneeId) || [];
+        list.push(it);
+        itemsByAssignee.set(it.assigneeId, list);
+      }
+
+      for (const [recipientId, assignedItems] of itemsByAssignee.entries()) {
+        const msg =
+          assignedItems.length === 1
+            ? `${actorName} assigned "${assignedItems[0].text}" in "${canonicalTitle.title}" (${priority}) to you.`
+            : `${actorName} assigned ${assignedItems.length} items in "${canonicalTitle.title}" (${priority}) to you.`;
+        await sendTaskNotification({
+          recipientId,
+          actorId: ctx.userId,
+          title: 'New Task Assigned',
+          message: msg,
+          type: NotificationType.TASK_ASSIGNED,
+          taskId,
+          priority,
+        });
+      }
+
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId });
+
+      const createdRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, taskId);
+      const [hydrated] = await hydrateTasks(createdRows);
+      return res.status(201).json({ success: true, data: hydrated });
+    } catch (error) {
+      console.error('[TaskBoardController.createTask] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to create task' });
+    }
+  }
+
+  static async updateTask(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Task not found' });
+      }
+      const task = rows[0];
+      const currentItems = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1 ORDER BY "position" ASC, "createdAt" ASC`,
+        id
+      );
+
+      const isAssigner = task.assignerId === ctx.userId;
+      const isAssignee = task.assigneeId === ctx.userId;
+      const isItemAssignee = currentItems.some((it: any) => it.assigneeId === ctx.userId);
+
+      if (!isAssigner && !isAssignee && !isItemAssignee) {
+        return res.status(403).json({ success: false, error: { message: 'Only the assigner or item assignee can modify this task' } });
+      }
+
+      const body = req.body || {};
+      const action: string | undefined = body.action;
+      const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
+      const actorName = actor?.fullName || 'A teammate';
+
+      let nextStatus: TaskBoardStatus = task.status;
+      let nextTitle: string = task.title;
+      let nextTitleId: string = task.titleId;
+      let nextPriority: TaskBoardPriority = task.priority;
+      let nextDueAt: Date = new Date(task.dueAt);
+      let nextAssigneeId: string = task.assigneeId;
+      let nextReassignCount: number = task.reassignCount;
+      let nextLastReassignNote: string | null = task.lastReassignNote;
+      let nextManualStatusSetById: string | null = task.manualStatusSetById;
+
+      const changedSummary: any = {};
+      let historyAction = 'UPDATED';
+      let historyNote: string | null = null;
+      let notifTitle = 'Task Updated';
+      let notifMessage = `${actorName} updated "${task.title}".`;
+      let notifType: NotificationType = NotificationType.TASK_STATUS_CHANGED;
+
+      let itemMutated = false;
+      let directRecipientId: string | null = null;
+      let reassignedFromTo: { from: string; to: string; itemText: string } | null = null;
+
+      // 0. Per-item workflow actions (START / MARK_COMPLETE / APPROVE / REASSIGN)
+      if (body.itemAction?.itemId && body.itemAction?.action) {
+        const target = currentItems.find((it: any) => it.id === body.itemAction.itemId);
+        if (!target) {
+          return res.status(404).json({ success: false, error: { message: 'Checklist item not found' } });
+        }
+        const iAct = String(body.itemAction.action);
+        const isTargetAssignee = target.assigneeId === ctx.userId || (!target.assigneeId && isAssignee);
+
+        if (iAct === 'START') {
+          if (!isTargetAssignee) {
+            return res.status(403).json({ success: false, error: { message: 'Only this item’s assignee can start it' } });
+          }
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardItem" SET "status" = 'IN_PROGRESS'::"TaskBoardStatus", "isCompleted" = false, "updatedAt" = NOW() WHERE "id" = $1`,
+            target.id
+          );
+          itemMutated = true;
+          historyAction = 'ITEM_STARTED';
+          notifTitle = 'Checklist Item Started';
+          notifMessage = `${actorName} started "${target.text}" in "${nextTitle}".`;
+        } else if (iAct === 'MARK_COMPLETE') {
+          if (!isTargetAssignee) {
+            return res.status(403).json({ success: false, error: { message: 'Only this item’s assignee can mark it complete' } });
+          }
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardItem" SET "status" = 'REVIEW'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $1`,
+            target.id
+          );
+          itemMutated = true;
+          historyAction = 'ITEM_MARKED_COMPLETE';
+          notifTitle = 'Item Ready for Review';
+          notifMessage = `${actorName} marked "${target.text}" in "${nextTitle}" ready for review.`;
+        } else if (iAct === 'APPROVE') {
+          if (!isAssigner) {
+            return res.status(403).json({ success: false, error: { message: 'Only the creator can approve items' } });
+          }
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardItem" SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "updatedAt" = NOW() WHERE "id" = $1`,
+            target.id
+          );
+          itemMutated = true;
+          directRecipientId = target.assigneeId || nextAssigneeId;
+          historyAction = 'ITEM_APPROVED';
+          notifTitle = 'Item Approved';
+          notifMessage = `${actorName} approved "${target.text}" in "${nextTitle}".`;
+        } else if (iAct === 'REASSIGN') {
+          if (!isAssigner) {
+            return res.status(403).json({ success: false, error: { message: 'Only the creator can reassign items' } });
+          }
+          const note = typeof body.itemAction.note === 'string' ? body.itemAction.note.trim() : '';
+          if (!note) {
+            return res.status(400).json({ success: false, error: { message: 'Please provide a note explaining why this item is reassigned' } });
+          }
+          if (body.itemAction.dueAt) {
+            const candidate = new Date(body.itemAction.dueAt);
+            if (isNaN(candidate.getTime()) || candidate.getTime() <= Date.now()) {
+              return res.status(400).json({ success: false, error: { message: 'New due date and time must be in the future' } });
+            }
+            nextDueAt = candidate;
+          } else if (nextDueAt.getTime() <= Date.now()) {
+            return res.status(400).json({
+              success: false,
+              error: { message: 'Due date has passed. Please provide a new future due date and time.' },
+            });
+          }
+
+          let itemNextAssignee = target.assigneeId || nextAssigneeId;
+          if (body.itemAction.assigneeId && body.itemAction.assigneeId !== itemNextAssignee) {
+            const member = await verifyWorkspaceMember(body.itemAction.assigneeId, ctx.workspaceId);
+            if (!member) {
+              return res.status(400).json({ success: false, error: { message: 'Assignee must belong to your workspace' } });
+            }
+            reassignedFromTo = { from: itemNextAssignee, to: body.itemAction.assigneeId, itemText: target.text };
+            itemNextAssignee = body.itemAction.assigneeId;
+          }
+
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardItem"
+             SET "status" = 'REASSIGNED'::"TaskBoardStatus",
+                 "isCompleted" = false,
+                 "isHighlighted" = true,
+                 "completedAt" = NULL,
+                 "reassignNote" = $1,
+                 "assigneeId" = $2,
+                 "updatedAt" = NOW()
+             WHERE "id" = $3`,
+            note,
+            itemNextAssignee,
+            target.id
+          );
+          itemMutated = true;
+          nextReassignCount += 1;
+          nextLastReassignNote = note;
+          directRecipientId = itemNextAssignee;
+          historyAction = 'REASSIGNED';
+          historyNote = note;
+          changedSummary.unticked = [target.text];
+          notifType = NotificationType.TASK_REASSIGNED;
+          notifTitle = 'Item Reassigned';
+          notifMessage = `${actorName} reassigned "${target.text}" in "${nextTitle}": ${note}`;
+        }
+      }
+
+      // 1. Handle explicit whole-task workflow actions
+      if (action === 'START') {
+        if (!isAssignee && !isItemAssignee) {
+          return res.status(403).json({ success: false, error: { message: 'Only an assignee can start this task' } });
+        }
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "status" = 'IN_PROGRESS'::"TaskBoardStatus", "updatedAt" = NOW()
+           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" IN ('TO_DO'::"TaskBoardStatus", 'REASSIGNED'::"TaskBoardStatus")`,
+          id,
+          ctx.userId
+        );
+        itemMutated = true;
+        nextManualStatusSetById = null;
+        historyAction = 'STARTED';
+        notifTitle = 'Task Started';
+        notifMessage = `${actorName} started "${task.title}".`;
+      } else if (action === 'MARK_COMPLETE') {
+        if (!isAssignee && !isItemAssignee) {
+          return res.status(403).json({ success: false, error: { message: 'Only an assignee can mark complete' } });
+        }
+        const myItems = currentItems.filter((it: any) => it.assigneeId === ctx.userId || (!it.assigneeId && isAssignee));
+        const allMyDone = myItems.length === 0 || myItems.every((it: any) => it.isCompleted);
+        if (!allMyDone) {
+          return res.status(400).json({ success: false, error: { message: 'Complete all your checklist items before marking for review' } });
+        }
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
+           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
+          id,
+          ctx.userId
+        );
+        itemMutated = true;
+        nextManualStatusSetById = null;
+        historyAction = 'MARKED_COMPLETE';
+        notifTitle = 'Task Ready for Review';
+        notifMessage = `${actorName} marked "${task.title}" ready for your review.`;
+      } else if (action === 'APPROVE') {
+        if (!isAssigner) {
+          return res.status(403).json({ success: false, error: { message: 'Only the assigner can approve this task' } });
+        }
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "updatedAt" = NOW()
+           WHERE "taskId" = $1`,
+          id
+        );
+        itemMutated = true;
+        nextManualStatusSetById = null;
+        historyAction = 'APPROVED';
+        notifTitle = 'Task Approved';
+        notifMessage = `${actorName} approved "${task.title}" as Completed.`;
+      } else if (action === 'REASSIGN') {
+        if (!isAssigner) {
+          return res.status(403).json({ success: false, message: 'Only the assigner can reassign this task' });
+        }
+        if (task.status !== 'REVIEW' && task.status !== 'COMPLETED') {
+          return res.status(400).json({ success: false, message: 'Only tasks in Review or Completed can be reassigned' });
+        }
+        const note = typeof body.note === 'string' ? body.note.trim() : '';
+        const untickItemIds: string[] = Array.isArray(body.untickItemIds) ? body.untickItemIds : [];
+        const newItemsToAdd: string[] = Array.isArray(body.newItems)
+          ? body.newItems.map((s: any) => (typeof s === 'string' ? s : s?.text || '').trim()).filter(Boolean)
+          : [];
+
+        if (!note && newItemsToAdd.length === 0) {
+          return res.status(400).json({ success: false, message: 'Please provide a note explaining the mistake or add new items' });
+        }
+        if (untickItemIds.length > 0 && !note) {
+          return res.status(400).json({ success: false, message: 'A note is required when unticking mistake items' });
+        }
+
+        // Due date check: if past due and no new future dueAt provided, reject
+        if (body.dueAt) {
+          const candidate = new Date(body.dueAt);
+          if (isNaN(candidate.getTime()) || candidate.getTime() <= Date.now()) {
+            return res.status(400).json({ success: false, message: 'New due date and time must be in the future' });
+          }
+          nextDueAt = candidate;
+        } else if (nextDueAt.getTime() <= Date.now()) {
+          return res.status(400).json({
+            success: false,
+            message: 'Due date has passed. Please provide a new future due date and time to reassign.',
+          });
+        }
+
+        if (body.assigneeId && body.assigneeId !== task.assigneeId) {
+          const candidateAssignee = await verifyWorkspaceMember(body.assigneeId, ctx.workspaceId);
+          if (!candidateAssignee) {
+            return res.status(400).json({ success: false, message: 'Selected assignee does not belong to your workspace' });
+          }
+          nextAssigneeId = body.assigneeId;
+        }
+
+        const untickedTexts: string[] = [];
+        for (const itemId of untickItemIds) {
+          const found = currentItems.find((it: any) => it.id === itemId);
+          if (found) {
+            untickedTexts.push(found.text);
+            await prisma.$executeRawUnsafe(
+              `UPDATE "TaskBoardItem" SET "isCompleted" = false, "isHighlighted" = true, "completedAt" = NULL, "updatedAt" = NOW() WHERE "id" = $1`,
+              itemId
+            );
+          }
+        }
+
+        let nextPos = currentItems.length;
+        for (const text of newItemsToAdd) {
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO "TaskBoardItem" ("id", "taskId", "text", "isCompleted", "isHighlighted", "position")
+             VALUES ($1, $2, $3, false, true, $4)`,
+            crypto.randomUUID(),
+            id,
+            text,
+            nextPos++
+          );
+        }
+
+        nextStatus = 'REASSIGNED';
+        nextReassignCount += 1;
+        nextLastReassignNote = note || `Added ${newItemsToAdd.length} new item(s)`;
+        nextManualStatusSetById = null;
+        historyAction = 'REASSIGNED';
+        historyNote = nextLastReassignNote;
+        changedSummary.unticked = untickedTexts;
+        changedSummary.added = newItemsToAdd;
+        notifType = NotificationType.TASK_REASSIGNED;
+        notifTitle = 'Task Reassigned';
+        notifMessage = `${actorName} reassigned "${task.title}": ${nextLastReassignNote}`;
+      }
+
+      // 2. Handle field edits (title, priority, dueAt, assigneeId) - assigner only
+      if (action !== 'REASSIGN') {
+        if (body.title !== undefined && body.title !== task.title) {
+          if (!isAssigner) return res.status(403).json({ success: false, message: 'Only assigner can edit title' });
+          const cleaned = cleanTitleText(String(body.title));
+          const normalized = normalizeTitle(cleaned);
+          if (!cleaned) return res.status(400).json({ success: false, message: 'Title cannot be empty' });
+
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO "TaskBoardTitle" ("id", "workspaceId", "title", "normalizedTitle", "createdById")
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT ("workspaceId", "normalizedTitle") DO NOTHING`,
+            crypto.randomUUID(),
+            ctx.workspaceId,
+            cleaned,
+            normalized,
+            ctx.userId
+          );
+          const tRows = await prisma.$queryRawUnsafe<any[]>(
+            `SELECT "id", "title" FROM "TaskBoardTitle" WHERE "workspaceId" = $1 AND "normalizedTitle" = $2`,
+            ctx.workspaceId,
+            normalized
+          );
+          nextTitle = tRows[0].title;
+          nextTitleId = tRows[0].id;
+          changedSummary.title = nextTitle;
+        }
+
+        if (body.priority !== undefined && body.priority !== task.priority) {
+          if (!isAssigner) return res.status(403).json({ success: false, message: 'Only assigner can edit priority' });
+          if (!VALID_PRIORITIES.includes(body.priority)) {
+            return res.status(400).json({ success: false, message: 'Invalid priority' });
+          }
+          nextPriority = body.priority;
+          changedSummary.priority = nextPriority;
+        }
+
+        if (body.dueAt !== undefined) {
+          const candidate = new Date(body.dueAt);
+          if (isNaN(candidate.getTime())) {
+            return res.status(400).json({ success: false, message: 'Invalid due date' });
+          }
+          if (candidate.getTime() !== nextDueAt.getTime()) {
+            if (!isAssigner) return res.status(403).json({ success: false, message: 'Only assigner can edit due date' });
+            if (candidate.getTime() <= Date.now()) {
+              return res.status(400).json({ success: false, message: 'Due date and time must be in the future' });
+            }
+            nextDueAt = candidate;
+            changedSummary.dueAt = candidate.toISOString();
+          }
+        }
+
+        if (body.assigneeId !== undefined && body.assigneeId !== task.assigneeId) {
+          if (!isAssigner) return res.status(403).json({ success: false, message: 'Only assigner can change assignee' });
+          const member = await verifyWorkspaceMember(body.assigneeId, ctx.workspaceId);
+          if (!member) {
+            return res.status(400).json({ success: false, message: 'Assignee must belong to your workspace' });
+          }
+          nextAssigneeId = body.assigneeId;
+          changedSummary.assigneeChanged = true;
+        }
+      }
+
+      // 3. Handle checklist item operations (add/edit/delete/toggle)
+      if (body.toggleItemId) {
+        const target = currentItems.find((it: any) => it.id === body.toggleItemId);
+        if (!target) return res.status(404).json({ success: false, error: { message: 'Checklist item not found' } });
+        const canTickItem = target.assigneeId === ctx.userId || (!target.assigneeId && isAssignee);
+        if (!canTickItem) {
+          return res.status(403).json({ success: false, error: { message: 'Only this item’s assignee can tick or untick it' } });
+        }
+        if ((target.status || 'TO_DO') === 'TO_DO' && !target.isCompleted) {
+          return res.status(400).json({ success: false, error: { message: 'Please click Start before checking off this item' } });
+        }
+        const nextDone = !target.isCompleted;
+        const nextItemStatus =
+          nextDone && (target.status === 'TO_DO' || target.status === 'REASSIGNED')
+            ? 'IN_PROGRESS'
+            : !nextDone && (target.status === 'COMPLETED' || target.status === 'REVIEW')
+            ? 'IN_PROGRESS'
+            : target.status || 'IN_PROGRESS';
+
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "isCompleted" = $1,
+               "status" = $2::"TaskBoardStatus",
+               "isHighlighted" = CASE WHEN $1 = true THEN false ELSE "isHighlighted" END,
+               "completedAt" = CASE WHEN $1 = true THEN NOW() ELSE NULL END,
+               "updatedAt" = NOW()
+           WHERE "id" = $3`,
+          nextDone,
+          nextItemStatus,
+          target.id
+        );
+        itemMutated = true;
+        changedSummary.toggled = { text: target.text, completed: nextDone };
+        historyAction = nextDone ? 'ITEM_TICKED' : 'ITEM_UNTICKED';
+        notifTitle = nextDone ? 'Task Item Completed' : 'Task Item Unticked';
+        notifMessage = `${actorName} ${nextDone ? 'completed' : 'unticked'} "${target.text}" in "${nextTitle}".`;
+      }
+
+      if (body.addItem) {
+        if (!isAssigner) {
+          return res.status(403).json({ success: false, error: { message: 'Only the task creator can add items' } });
+        }
+        const text =
+          typeof body.addItem === 'string'
+            ? body.addItem.trim()
+            : typeof body.addItem?.text === 'string'
+            ? body.addItem.text.trim()
+            : '';
+        const remarkRaw =
+          typeof body.addItem === 'object'
+            ? body.addItem?.remark ?? body.addItem?.description
+            : body.addItemDescription;
+        const remark = typeof remarkRaw === 'string' && remarkRaw.trim() ? remarkRaw.trim() : null;
+        const itemAssigneeId =
+          typeof body.addItem === 'object' && typeof body.addItem?.assigneeId === 'string' && body.addItem.assigneeId.trim()
+            ? body.addItem.assigneeId.trim()
+            : nextAssigneeId;
+
+        const member = await verifyWorkspaceMember(itemAssigneeId, ctx.workspaceId);
+        if (!member) {
+          return res.status(400).json({ success: false, error: { message: 'Item assignee must belong to your workspace' } });
+        }
+
+        if (text) {
+          const isFinishedTask = task.status === 'REVIEW' || task.status === 'COMPLETED';
+          const initialItemStatus = isFinishedTask ? 'REASSIGNED' : 'TO_DO';
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO "TaskBoardItem"
+              ("id", "taskId", "text", "description", "remark", "assigneeId", "status", "isCompleted", "isHighlighted", "position")
+             VALUES ($1, $2, $3, $4, $4, $5, $6::"TaskBoardStatus", false, $7, $8)`,
+            crypto.randomUUID(),
+            id,
+            text,
+            remark,
+            itemAssigneeId,
+            initialItemStatus,
+            isFinishedTask,
+            currentItems.length
+          );
+          itemMutated = true;
+          directRecipientId = itemAssigneeId;
+          changedSummary.addedItem = text;
+          if (isFinishedTask) {
+            nextReassignCount += 1;
+            nextLastReassignNote = body.note?.trim() || `New work added: ${text}`;
+            historyAction = 'REASSIGNED';
+            historyNote = nextLastReassignNote;
+            notifType = NotificationType.TASK_REASSIGNED;
+            notifTitle = 'Task Reassigned';
+            notifMessage = `${actorName} added "${text}" to "${nextTitle}" (Reassigned).`;
+          } else {
+            historyAction = 'ITEM_ADDED';
+            notifTitle = 'Task Item Added';
+            notifMessage = `${actorName} added "${text}" to "${nextTitle}".`;
+          }
+        }
+      }
+
+      if (body.editItem?.id && typeof body.editItem?.text === 'string' && body.editItem.text.trim()) {
+        if (!isAssigner) {
+          return res.status(403).json({ success: false, error: { message: 'Only the task creator can edit items' } });
+        }
+        const target = currentItems.find((it: any) => it.id === body.editItem.id);
+        if (!target) return res.status(404).json({ success: false, error: { message: 'Checklist item not found' } });
+        const rawRemark = body.editItem.remark !== undefined ? body.editItem.remark : body.editItem.description;
+        const nextDesc =
+          rawRemark !== undefined
+            ? typeof rawRemark === 'string' && rawRemark.trim()
+              ? rawRemark.trim()
+              : null
+            : target.remark ?? target.description;
+
+        let nextItemAssignee = target.assigneeId || nextAssigneeId;
+        if (body.editItem.assigneeId && body.editItem.assigneeId !== nextItemAssignee) {
+          const member = await verifyWorkspaceMember(body.editItem.assigneeId, ctx.workspaceId);
+          if (!member) {
+            return res.status(400).json({ success: false, error: { message: 'Assignee must belong to your workspace' } });
+          }
+          reassignedFromTo = { from: nextItemAssignee, to: body.editItem.assigneeId, itemText: body.editItem.text.trim() };
+          nextItemAssignee = body.editItem.assigneeId;
+        }
+
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "text" = $1, "description" = $2, "remark" = $2, "assigneeId" = $3, "updatedAt" = NOW()
+           WHERE "id" = $4`,
+          body.editItem.text.trim(),
+          nextDesc,
+          nextItemAssignee,
+          target.id
+        );
+        itemMutated = true;
+        directRecipientId = nextItemAssignee;
+        changedSummary.editedItem = { from: target.text, to: body.editItem.text.trim() };
+        historyAction = 'ITEM_EDITED';
+        notifTitle = 'Task Item Edited';
+        notifMessage = `${actorName} updated "${body.editItem.text.trim()}" in "${nextTitle}".`;
+      }
+
+      if (body.deleteItemId) {
+        if (!isAssigner) return res.status(403).json({ success: false, error: { message: 'Only assigner can delete items' } });
+        const target = currentItems.find((it: any) => it.id === body.deleteItemId);
+        if (target) {
+          await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardItem" WHERE "id" = $1`, target.id);
+          itemMutated = true;
+          directRecipientId = target.assigneeId || nextAssigneeId;
+          changedSummary.deletedItem = target.text;
+          historyAction = 'ITEM_DELETED';
+          notifTitle = 'Task Item Removed';
+          notifMessage = `${actorName} removed "${target.text}" from "${nextTitle}".`;
+        }
+      }
+
+      // Recompute parent Task status from item statuses whenever items changed
+      if (itemMutated && !body.status) {
+        const refreshedItems = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1`,
+          id
+        );
+        nextStatus = computeTaskStatusFromItems(refreshedItems);
+        nextManualStatusSetById = null;
+      }
+
+      // 4. Manual status dropdown override
+      if (body.status && body.status !== task.status && !action && !body.itemAction) {
+        if (!VALID_STATUSES.includes(body.status)) {
+          return res.status(400).json({ success: false, error: { message: 'Invalid status' } });
+        }
+        if (!isAssigner && (body.status === 'COMPLETED' || body.status === 'REASSIGNED')) {
+          return res.status(403).json({
+            success: false,
+            error: { message: 'Only the assigner can set status to Completed or Reassigned' },
+          });
+        }
+        nextStatus = body.status;
+        nextManualStatusSetById = ctx.userId;
+        historyAction = 'STATUS_CHANGED';
+        notifTitle = 'Task Status Updated';
+        notifMessage = `${actorName} changed "${nextTitle}" status to ${nextStatus.replace('_', ' ')}.`;
+      }
+
+      // Persist TaskBoardTask update
+      await prisma.$executeRawUnsafe(
+        `UPDATE "TaskBoardTask"
+         SET "titleId" = $1,
+             "title" = $2,
+             "priority" = $3::"TaskBoardPriority",
+             "status" = $4::"TaskBoardStatus",
+             "dueAt" = $5,
+             "assigneeId" = $6,
+             "reassignCount" = $7,
+             "lastReassignNote" = $8,
+             "manualStatusSetById" = $9,
+             "updatedAt" = NOW()
+         WHERE "id" = $10`,
+        nextTitleId,
+        nextTitle,
+        nextPriority,
+        nextStatus,
+        nextDueAt,
+        nextAssigneeId,
+        nextReassignCount,
+        nextLastReassignNote,
+        nextManualStatusSetById,
+        id
+      );
+
+      // If reassigned on same dueAt, clear prior non-overdue reminder logs so reminders restart cleanly
+      if (nextStatus === 'REASSIGNED' && task.status !== 'REASSIGNED') {
+        await prisma.$executeRawUnsafe(
+          `DELETE FROM "TaskBoardReminderLog" WHERE "taskId" = $1 AND "assigneeId" = $2`,
+          id,
+          nextAssigneeId
+        );
+      }
+
+      // Write audit log
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TaskBoardHistory"
+          ("id", "taskId", "actorId", "action", "note", "changedItems", "fromStatus", "toStatus", "fromAssigneeId", "toAssigneeId")
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)`,
+        crypto.randomUUID(),
+        id,
+        ctx.userId,
+        historyAction,
+        historyNote,
+        JSON.stringify(changedSummary),
+        task.status,
+        nextStatus,
+        task.assigneeId,
+        nextAssigneeId
+      );
+
+      // Dispatch notifications (never to actor)
+      if (reassignedFromTo) {
+        await sendTaskNotification({
+          recipientId: reassignedFromTo.from,
+          actorId: ctx.userId,
+          title: 'Item Unassigned',
+          message: `${actorName} reassigned "${reassignedFromTo.itemText}" in "${nextTitle}" to another teammate.`,
+          type: NotificationType.TASK_REASSIGNED,
+          taskId: id,
+          priority: nextPriority,
+        });
+        await sendTaskNotification({
+          recipientId: reassignedFromTo.to,
+          actorId: ctx.userId,
+          title: 'Item Assigned',
+          message: `${actorName} assigned "${reassignedFromTo.itemText}" in "${nextTitle}" to you.`,
+          type: NotificationType.TASK_ASSIGNED,
+          taskId: id,
+          priority: nextPriority,
+        });
+      } else if (nextAssigneeId !== task.assigneeId) {
+        await sendTaskNotification({
+          recipientId: task.assigneeId,
+          actorId: ctx.userId,
+          title: 'Task Unassigned',
+          message: `${actorName} reassigned "${nextTitle}" to another teammate.`,
+          type: NotificationType.TASK_REASSIGNED,
+          taskId: id,
+          priority: nextPriority,
+        });
+        await sendTaskNotification({
+          recipientId: nextAssigneeId,
+          actorId: ctx.userId,
+          title: 'New Task Assigned',
+          message: `${actorName} assigned "${nextTitle}" to you.`,
+          type: NotificationType.TASK_ASSIGNED,
+          taskId: id,
+          priority: nextPriority,
+        });
+      } else if (isAssigner) {
+        if (directRecipientId) {
+          await sendTaskNotification({
+            recipientId: directRecipientId,
+            actorId: ctx.userId,
+            title: notifTitle,
+            message: notifMessage,
+            type: notifType,
+            taskId: id,
+            priority: nextPriority,
+          });
+        } else {
+          const allAssignees = Array.from(
+            new Set(currentItems.map((it: any) => it.assigneeId).filter(Boolean).concat(nextAssigneeId))
+          );
+          for (const recId of allAssignees) {
+            await sendTaskNotification({
+              recipientId: recId,
+              actorId: ctx.userId,
+              title: notifTitle,
+              message: notifMessage,
+              type: notifType,
+              taskId: id,
+              priority: nextPriority,
+            });
+          }
+        }
+      } else {
+        await sendTaskNotification({
+          recipientId: task.assignerId,
+          actorId: ctx.userId,
+          title: notifTitle,
+          message: notifMessage,
+          type: notifType,
+          taskId: id,
+          priority: nextPriority,
+        });
+      }
+
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
+
+      const updatedRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, id);
+      const [hydrated] = await hydrateTasks(updatedRows);
+      return res.json({ success: true, data: hydrated });
+    } catch (error) {
+      console.error('[TaskBoardController.updateTask] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to update task' });
+    }
+  }
+
+  static async submitReport(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, error: { message: 'Task not found' } });
+      }
+      const task = rows[0];
+
+      const itemRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "assigneeId" FROM "TaskBoardItem" WHERE "taskId" = $1`,
+        id
+      );
+      const isAllowed =
+        task.assignerId === ctx.userId ||
+        task.assigneeId === ctx.userId ||
+        itemRows.some((it: any) => it.assigneeId === ctx.userId);
+      if (!isAllowed) {
+        return res.status(403).json({ success: false, error: { message: 'Access denied' } });
+      }
+
+      const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+      if (!summary) {
+        return res.status(400).json({ success: false, error: { message: 'Report summary is required' } });
+      }
+
+      const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+      const cleanAttachments = rawAttachments
+        .filter((a: any) => a && typeof a.fileUrl === 'string' && a.fileUrl.trim())
+        .map((a: any) => ({
+          fileUrl: String(a.fileUrl).trim(),
+          fileName: String(a.fileName || 'image').trim(),
+          fileSize: Number(a.fileSize || 0),
+          mimeType: String(a.mimeType || 'image/png'),
+        }));
+
+      const reportId = crypto.randomUUID();
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO "TaskBoardReport" ("id", "taskId", "submitterId", "summary", "attachments")
+         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        reportId,
+        id,
+        ctx.userId,
+        summary,
+        JSON.stringify(cleanAttachments)
+      );
+
+      const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
+      await sendTaskNotification({
+        recipientId: task.assignerId,
+        actorId: ctx.userId,
+        title: 'Task Report Submitted',
+        message: `${actor?.fullName || 'An assignee'} submitted a report for "${task.title}".`,
+        type: NotificationType.REPORT_SUBMITTED,
+        taskId: id,
+        priority: task.priority,
+      });
+
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
+      return res.status(201).json({ success: true, data: { id: reportId } });
+    } catch (error: any) {
+      console.error('[TaskBoardController.submitReport] Error:', error);
+      return res.status(500).json({ success: false, error: { message: error?.message || 'Failed to submit report' } });
+    }
+  }
+
+  static async deleteTask(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Task not found' });
+      }
+      if (rows[0].assignerId !== ctx.userId) {
+        return res.status(403).json({ success: false, message: 'Only the assigner can delete this task' });
+      }
+
+      await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
+      return res.json({ success: true, message: 'Task deleted' });
+    } catch (error) {
+      console.error('[TaskBoardController.deleteTask] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to delete task' });
+    }
+  }
+
+  /**
+   * Periodic check for upcoming due reminders and overdue Task Board tasks.
+   * - LOW / MEDIUM: 1h before
+   * - HIGH: 1d and 1h before
+   * - URGENT: 1d, 1h, and 15m before
+   * - Overdue: notifies both assigner and assignee once per dueAtSnapshot
+   */
+  static async checkRemindersAndOverdue(): Promise<void> {
+    try {
+      await ensureTaskBoardSchema();
+      const now = new Date();
+      const tasks = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "status" != 'COMPLETED'::"TaskBoardStatus"`
+      );
+
+      for (const task of tasks) {
+        const dueAt = new Date(task.dueAt);
+        const diffMs = dueAt.getTime() - now.getTime();
+        const itemRows = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT DISTINCT "assigneeId" FROM "TaskBoardItem"
+           WHERE "taskId" = $1 AND "status" != 'COMPLETED'::"TaskBoardStatus" AND "assigneeId" IS NOT NULL`,
+          task.id
+        );
+        const targetAssignees: string[] = itemRows.length
+          ? itemRows.map((r: any) => r.assigneeId)
+          : [task.assigneeId];
+
+        if (diffMs <= 0) {
+          for (const recId of targetAssignees) {
+            const inserted = await prisma.$queryRawUnsafe<any[]>(
+              `INSERT INTO "TaskBoardReminderLog" ("id", "taskId", "assigneeId", "dueAtSnapshot", "reminderKey")
+               VALUES ($1, $2, $3, $4, 'overdue')
+               ON CONFLICT ("taskId", "assigneeId", "dueAtSnapshot", "reminderKey") DO NOTHING
+               RETURNING "id"`,
+              crypto.randomUUID(),
+              task.id,
+              recId,
+              dueAt
+            );
+            if (inserted.length > 0 && recId !== task.assignerId) {
+              await NotificationService.create({
+                userId: recId,
+                title: 'Task Overdue',
+                message: `Task "${task.title}" is now overdue.`,
+                type: NotificationType.TASK_OVERDUE,
+                link: `/task-board/${task.id}`,
+                priority: 'URGENT' as any,
+                metadata: { taskBoardTaskId: task.id },
+              });
+            }
+          }
+          const assignerInserted = await prisma.$queryRawUnsafe<any[]>(
+            `INSERT INTO "TaskBoardReminderLog" ("id", "taskId", "assigneeId", "dueAtSnapshot", "reminderKey")
+             VALUES ($1, $2, $3, $4, 'overdue_assigner')
+             ON CONFLICT ("taskId", "assigneeId", "dueAtSnapshot", "reminderKey") DO NOTHING
+             RETURNING "id"`,
+            crypto.randomUUID(),
+            task.id,
+            task.assignerId,
+            dueAt
+          );
+          if (assignerInserted.length > 0) {
+            await NotificationService.create({
+              userId: task.assignerId,
+              title: 'Assigned Task Overdue',
+              message: `Task "${task.title}" is overdue.`,
+              type: NotificationType.TASK_OVERDUE,
+              link: `/task-board/${task.id}`,
+              priority: 'HIGH' as any,
+              metadata: { taskBoardTaskId: task.id },
+            });
+          }
+          continue;
+        }
+
+        const thresholds: Array<{ key: string; ms: number; label: string }> = [];
+        if (task.priority === 'HIGH' || task.priority === 'URGENT') {
+          thresholds.push({ key: '1d', ms: 24 * 60 * 60 * 1000, label: '1 day' });
+        }
+        thresholds.push({ key: '1h', ms: 60 * 60 * 1000, label: '1 hour' });
+        if (task.priority === 'URGENT') {
+          thresholds.push({ key: '15m', ms: 15 * 60 * 1000, label: '15 minutes' });
+        }
+
+        for (const t of thresholds) {
+          if (diffMs <= t.ms) {
+            for (const recId of targetAssignees) {
+              const inserted = await prisma.$queryRawUnsafe<any[]>(
+                `INSERT INTO "TaskBoardReminderLog" ("id", "taskId", "assigneeId", "dueAtSnapshot", "reminderKey")
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT ("taskId", "assigneeId", "dueAtSnapshot", "reminderKey") DO NOTHING
+                 RETURNING "id"`,
+                crypto.randomUUID(),
+                task.id,
+                recId,
+                dueAt,
+                t.key
+              );
+              if (inserted.length > 0) {
+                await NotificationService.create({
+                  userId: recId,
+                  title: 'Task Due Soon',
+                  message: `Reminder: "${task.title}" (${task.priority}) is due within ${t.label}.`,
+                  type: NotificationType.DEADLINE_UPCOMING,
+                  link: `/task-board/${task.id}`,
+                  priority:
+                    (task.priority === 'URGENT' ? 'URGENT' : 'HIGH') as any,
+                  metadata: { taskBoardTaskId: task.id, reminderKey: t.key },
+                });
+              }
+            }
+          }
+        }
+      }
+    } catch (error) {
+      console.error('[TaskBoardController.checkRemindersAndOverdue] Error:', error);
+    }
+  }
+}
