@@ -12,6 +12,8 @@ router.get('/tasks', TaskBoardController.listTasks);
 router.get('/tasks/:id', TaskBoardController.getTask);
 router.post('/tasks', TaskBoardController.createTask);
 router.post('/tasks/:id/reports', TaskBoardController.submitReport);
+router.patch('/tasks/:id/reports/:reportId', TaskBoardController.updateReport);
+router.delete('/tasks/:id/reports/:reportId', TaskBoardController.deleteReport);
 router.patch('/tasks/:id', TaskBoardController.updateTask);
 router.delete('/tasks/:id', TaskBoardController.deleteTask);
 

@@ -511,9 +511,9 @@ export class ReportController {
           avatarUrl: true,
           createdAt: true,
           assignedTasks: {
-            where: isCallerSupervisor ? { creatorId: user.userId } : undefined,
             select: {
               id: true,
+              creatorId: true,
               status: true,
               dueDate: true,
             },
@@ -539,21 +539,31 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbItemRows = userIdsList.length
         ? await prisma.$queryRawUnsafe<any[]>(
-            `SELECT i."id", i."assigneeId", i."status"::text AS "status", i."isCompleted", t."dueAt", t."assignerId"
+            `SELECT i."id", i."taskId", i."assigneeId", i."status"::text AS "status", i."isCompleted", t."dueAt", t."assignerId"
              FROM "TaskBoardItem" i
              JOIN "TaskBoardTask" t ON t."id" = i."taskId"
-             WHERE i."assigneeId" = ANY($1::text[])
-             ${isCallerSupervisor ? 'AND t."assignerId" = $2' : ''}`,
-            ...(isCallerSupervisor ? [userIdsList, user.userId] : [userIdsList])
+             WHERE i."assigneeId" = ANY($1::text[])`,
+            userIdsList
           )
         : [];
 
-      const tbByUser = new Map<string, any[]>();
+      const tbGroupedByUserTask = new Map<string, Map<string, { dueAt: any; items: any[] }>>();
       for (const row of tbItemRows) {
         if (!row.assigneeId) continue;
-        const arr = tbByUser.get(row.assigneeId) || [];
-        arr.push(row);
-        tbByUser.set(row.assigneeId, arr);
+        if (isCallerSupervisor && row.assigneeId !== user.userId && row.assignerId !== user.userId) {
+          continue;
+        }
+        let userTaskMap = tbGroupedByUserTask.get(row.assigneeId);
+        if (!userTaskMap) {
+          userTaskMap = new Map();
+          tbGroupedByUserTask.set(row.assigneeId, userTaskMap);
+        }
+        let entry = userTaskMap.get(row.taskId);
+        if (!entry) {
+          entry = { dueAt: row.dueAt, items: [] };
+          userTaskMap.set(row.taskId, entry);
+        }
+        entry.items.push(row);
       }
 
       const tbReportCounts = userIdsList.length
@@ -569,9 +579,13 @@ export class ReportController {
 
       const now = new Date();
       const users = rawUsers.map((u) => {
-        const tasks = u.assignedTasks || [];
-        const tbItems = tbByUser.get(u.id) || [];
-        const total = tasks.length + tbItems.length;
+        const rawUserTasks = u.assignedTasks || [];
+        const tasks =
+          isCallerSupervisor && u.id !== user.userId
+            ? rawUserTasks.filter((t: any) => t.creatorId === user.userId)
+            : rawUserTasks;
+        const tbTaskEntries = Array.from(tbGroupedByUserTask.get(u.id)?.values() || []);
+        const total = tasks.length + tbTaskEntries.length;
         let completed = 0;
         let inProgress = 0;
         let todo = 0;
@@ -602,8 +616,14 @@ export class ReportController {
           }
         }
 
-        for (const item of tbItems) {
-          const st = item.status || (item.isCompleted ? 'COMPLETED' : 'TO_DO');
+        for (const entry of tbTaskEntries) {
+          const itemStatuses = entry.items.map((it: any) => it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+          let st = 'TO_DO';
+          if (itemStatuses.every((s: string) => s === 'COMPLETED')) st = 'COMPLETED';
+          else if (itemStatuses.every((s: string) => s === 'REVIEW' || s === 'COMPLETED')) st = 'REVIEW';
+          else if (itemStatuses.every((s: string) => s === 'TO_DO')) st = 'TO_DO';
+          else st = 'IN_PROGRESS';
+
           if (st === 'COMPLETED') {
             completed++;
           } else if (st === 'IN_PROGRESS') {
@@ -614,8 +634,8 @@ export class ReportController {
             todo++;
           }
 
-          if (st !== 'COMPLETED' && item.dueAt) {
-            if (new Date(item.dueAt) < now) {
+          if (st !== 'COMPLETED' && entry.dueAt) {
+            if (new Date(entry.dueAt) < now) {
               overdue++;
             } else {
               due++;
@@ -808,9 +828,9 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbDetailRows = await prisma.$queryRawUnsafe<any[]>(
         `SELECT i."id" AS "itemId", i."text" AS "itemText", i."remark", i."description", i."status"::text AS "itemStatus",
-                i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt",
+                i."reassignNote", i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt",
                 t."id" AS "taskBoardId", t."title" AS "taskTitle", t."priority"::text AS "priority",
-                t."dueAt", t."createdAt", t."assignerId"
+                t."dueAt", t."createdAt", t."assignerId", t."reassignCount"
          FROM "TaskBoardItem" i
          JOIN "TaskBoardTask" t ON t."id" = i."taskId"
          WHERE i."assigneeId" = $1
@@ -832,30 +852,52 @@ export class ReportController {
       ]);
       const tbCreatorMap = new Map(tbCreators.map((c) => [c.id, c]));
 
-      const mapTbStatus = (s: string, done: boolean): TaskStatus => {
-        if (s === 'COMPLETED' || done) return TaskStatus.COMPLETED;
-        if (s === 'IN_PROGRESS') return TaskStatus.IN_PROGRESS;
-        if (s === 'REVIEW') return TaskStatus.IN_REVIEW;
-        return TaskStatus.TODO;
-      };
+      const tbDetailGrouped = new Map<string, any[]>();
+      for (const r of tbDetailRows) {
+        const arr = tbDetailGrouped.get(r.taskBoardId) || [];
+        arr.push(r);
+        tbDetailGrouped.set(r.taskBoardId, arr);
+      }
 
-      const mappedTbTasks = tbDetailRows.map((r) => {
-        const c = tbCreatorMap.get(r.assignerId) || null;
+      const mappedTbTasks = Array.from(tbDetailGrouped.values()).map((groupItems) => {
+        const first = groupItems[0];
+        const c = tbCreatorMap.get(first.assignerId) || null;
+        const itemStatuses = groupItems.map((it) => it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+        let groupStatus: TaskStatus = TaskStatus.TODO;
+        if (itemStatuses.every((s) => s === 'COMPLETED')) groupStatus = TaskStatus.COMPLETED;
+        else if (itemStatuses.every((s) => s === 'REVIEW' || s === 'COMPLETED')) groupStatus = TaskStatus.IN_REVIEW;
+        else if (itemStatuses.every((s) => s === 'TO_DO')) groupStatus = TaskStatus.TODO;
+        else groupStatus = TaskStatus.IN_PROGRESS;
+
+        const completedCount = groupItems.filter((it) => it.isCompleted || it.itemStatus === 'COMPLETED').length;
+        const latestCompletedAt =
+          groupStatus === TaskStatus.COMPLETED
+            ? groupItems
+                .map((it) => it.completedAt)
+                .filter(Boolean)
+                .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || null
+            : null;
+        const latestUpdatedAt =
+          groupItems
+            .map((it) => it.itemUpdatedAt || it.createdAt)
+            .filter(Boolean)
+            .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || first.createdAt;
+
         return {
-          id: r.taskBoardId,
-          taskBoardId: r.taskBoardId,
+          id: first.taskBoardId,
+          taskBoardId: first.taskBoardId,
           isTaskBoard: true,
-          title: `${r.taskTitle} — ${r.itemText}`,
-          description: r.remark || r.description || null,
-          status: mapTbStatus(r.itemStatus, r.isCompleted),
-          priority: r.priority,
-          progress: r.isCompleted ? 100 : 0,
-          startDate: r.createdAt,
-          dueDate: r.dueAt,
-          completedAt: r.completedAt,
-          createdAt: r.createdAt,
-          updatedAt: r.itemUpdatedAt || r.createdAt,
-          creatorId: r.assignerId,
+          title: first.taskTitle,
+          description: groupItems.map((it) => it.itemText).filter(Boolean).join(', ') || null,
+          status: groupStatus,
+          priority: first.priority,
+          progress: groupItems.length > 0 ? Math.round((completedCount / groupItems.length) * 100) : 0,
+          startDate: first.createdAt,
+          dueDate: first.dueAt,
+          completedAt: latestCompletedAt,
+          createdAt: first.createdAt,
+          updatedAt: latestUpdatedAt,
+          creatorId: first.assignerId,
           creator: c ? { ...c, isSupervisor: creatorSupMap.get(c.id) ?? false } : null,
           forwardHistory: null,
           initialAssignee: null,
@@ -873,7 +915,7 @@ export class ReportController {
             : null,
         })),
         ...mappedTbTasks,
-      ];
+      ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
       // Collect unique available dates (YYYY-MM-DD) for the Date dropdown filter
       const toDateKey = (val: Date | string | null | undefined): string | null => {
@@ -964,8 +1006,17 @@ export class ReportController {
               },
             })
           : 0;
-      const tbReassigned = tbDetailRows.filter((r) => r.itemStatus === 'REASSIGNED').length;
-      const reassignedTasks = legacyReassigned + tbReassigned;
+      const tbReassignedItems = tbDetailRows.filter(
+        (r) => r.itemStatus === 'REASSIGNED' || Boolean(r.reassignNote)
+      ).length;
+      const tbReassignedFallbackTasks =
+        tbReassignedItems > 0
+          ? 0
+          : Array.from(tbDetailGrouped.values()).reduce(
+              (sum, groupItems) => sum + Number(groupItems[0]?.reassignCount || 0),
+              0
+            );
+      const reassignedTasks = legacyReassigned + tbReassignedItems + tbReassignedFallbackTasks;
 
       // Fetch all reports across every task this user is assigned to or contributed to (visible to both Admin & Supervisor; review button stays restricted to task assignor)
       const relatedTaskIds = Array.from(
@@ -1005,7 +1056,9 @@ export class ReportController {
             })
           : [];
 
-      const allTaskReports = [...legacyTaskReports, ...mappedTbReports];
+      const allTaskReports = [...legacyTaskReports, ...mappedTbReports].sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
 
       const now = new Date();
       const startOfDay = new Date(now);

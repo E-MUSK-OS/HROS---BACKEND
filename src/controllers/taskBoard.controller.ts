@@ -12,8 +12,8 @@ type TaskBoardPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
 const VALID_STATUSES: TaskBoardStatus[] = ['TO_DO', 'IN_PROGRESS', 'REVIEW', 'REASSIGNED', 'COMPLETED'];
 const VALID_PRIORITIES: TaskBoardPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
 
-const TASK_COLS = `"id", "workspaceId", "titleId", "title", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assignerId", "assigneeId", "reassignCount", "lastReassignNote", "manualStatusSetById", "createdAt", "updatedAt"`;
-const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "createdAt", "updatedAt"`;
+const TASK_COLS = `"id", "workspaceId", "titleId", "title", "projectId", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assignerId", "assigneeId", "reassignCount", "lastReassignNote", "manualStatusSetById", "createdAt", "updatedAt"`;
+const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "approvedAt", "createdAt", "updatedAt"`;
 const HISTORY_COLS = `"id", "taskId", "actorId", "action", "note", "changedItems", "fromStatus", "toStatus", "fromAssigneeId", "toAssigneeId", "createdAt"`;
 
 function computeTaskStatusFromItems(items: Array<{ status?: string; isCompleted?: boolean }>): TaskBoardStatus {
@@ -80,10 +80,23 @@ async function hydrateTasks(taskRows: any[]) {
   if (taskRows.length === 0) return [];
   const taskIds = taskRows.map((t) => t.id);
 
-  const items = await prisma.$queryRawUnsafe<any[]>(
-    `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = ANY($1::text[]) ORDER BY "position" ASC, "createdAt" ASC`,
-    taskIds
-  );
+  const [items, reportSubmitters] = await Promise.all([
+    prisma.$queryRawUnsafe<any[]>(
+      `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = ANY($1::text[]) ORDER BY "position" ASC, "createdAt" ASC`,
+      taskIds
+    ),
+    prisma.$queryRawUnsafe<any[]>(
+      `SELECT DISTINCT "taskId", "submitterId" FROM "TaskBoardReport" WHERE "taskId" = ANY($1::text[])`,
+      taskIds
+    ),
+  ]);
+
+  const reportedByMap = new Map<string, string[]>();
+  for (const r of reportSubmitters) {
+    const arr = reportedByMap.get(r.taskId) || [];
+    arr.push(r.submitterId);
+    reportedByMap.set(r.taskId, arr);
+  }
 
   const userIds = Array.from(
     new Set(
@@ -94,13 +107,23 @@ async function hydrateTasks(taskRows: any[]) {
     )
   );
 
-  const users = userIds.length
-    ? await prisma.user.findMany({
-        where: { id: { in: userIds } },
-        select: { id: true, fullName: true, email: true, role: true, isSupervisor: true },
-      })
-    : [];
+  const projectIds = Array.from(new Set(taskRows.map((t) => t.projectId).filter(Boolean)));
+  const [users, projects] = await Promise.all([
+    userIds.length
+      ? prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, fullName: true, email: true, role: true, isSupervisor: true },
+        })
+      : Promise.resolve([]),
+    projectIds.length
+      ? prisma.project.findMany({
+          where: { id: { in: projectIds } },
+          select: { id: true, name: true },
+        })
+      : Promise.resolve([]),
+  ]);
 
+  const projectMap = new Map(projects.map((p: any) => [p.id, p]));
   const userMap = new Map(users.map((u: any) => [u.id, { ...u, name: u.fullName }]));
   const itemsMap = new Map<string, any[]>();
   for (const item of items) {
@@ -124,9 +147,11 @@ async function hydrateTasks(taskRows: any[]) {
 
     return {
       ...t,
+      project: t.projectId ? projectMap.get(t.projectId) || null : null,
       assigner: userMap.get(t.assignerId) || null,
       assignee: userMap.get(t.assigneeId) || null,
       assignees: Array.from(distinctAssigneesMap.values()),
+      reportedByUserIds: reportedByMap.get(t.id) || [],
       items: taskItems,
     };
   });
@@ -202,7 +227,6 @@ export class TaskBoardController {
 
       const users = await prisma.user.findMany({
         where: {
-          id: { not: ctx.userId },
           status: 'ACTIVE',
           isSuperAdmin: false,
           OR: [{ id: ctx.workspaceId }, { adminId: ctx.workspaceId }],
@@ -268,8 +292,12 @@ export class TaskBoardController {
       }
 
       if (statusFilter && VALID_STATUSES.includes(statusFilter as TaskBoardStatus)) {
-        conditions.push(`"status" = $${idx++}::"TaskBoardStatus"`);
-        params.push(statusFilter);
+        if (statusFilter === 'REASSIGNED') {
+          conditions.push(`("status" = 'REASSIGNED'::"TaskBoardStatus" OR "reassignCount" > 0)`);
+        } else {
+          conditions.push(`"status" = $${idx++}::"TaskBoardStatus"`);
+          params.push(statusFilter);
+        }
       }
 
       if (priorityFilter && VALID_PRIORITIES.includes(priorityFilter as TaskBoardPriority)) {
@@ -285,12 +313,33 @@ export class TaskBoardController {
       const rows = await prisma.$queryRawUnsafe<any[]>(
         `SELECT ${TASK_COLS} FROM "TaskBoardTask"
          WHERE ${conditions.join(' AND ')}
-         ORDER BY "dueAt" ASC, "updatedAt" DESC`,
+         ORDER BY "createdAt" DESC, "updatedAt" DESC`,
         ...params
       );
 
       const hydrated = await hydrateTasks(rows);
-      return res.json({ success: true, data: hydrated });
+      const taskIds = hydrated.map((t: any) => t.id);
+      const unreadCountMap = new Map<string, number>();
+      if (taskIds.length > 0) {
+        const unreadNotifs = await prisma.notification.findMany({
+          where: {
+            userId: ctx.userId,
+            isRead: false,
+            link: { in: taskIds.map((tid: string) => `/task-board/${tid}`) },
+          },
+          select: { link: true },
+        });
+        for (const n of unreadNotifs) {
+          if (!n.link) continue;
+          const tid = n.link.replace('/task-board/', '');
+          unreadCountMap.set(tid, (unreadCountMap.get(tid) || 0) + 1);
+        }
+      }
+      const withUnread = hydrated.map((t: any) => ({
+        ...t,
+        unreadNotificationCount: unreadCountMap.get(t.id) || 0,
+      }));
+      return res.json({ success: true, data: withUnread });
     } catch (error) {
       console.error('[TaskBoardController.listTasks] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to load Task Board tasks' });
@@ -352,6 +401,22 @@ export class TaskBoardController {
           })
         : [];
       const actorMap = new Map(actors.map((a: any) => [a.id, { ...a, name: a.fullName }]));
+
+      // Mark unread notifications for this specific task as read for the viewer
+      const marked = await prisma.notification.updateMany({
+        where: {
+          userId: ctx.userId,
+          isRead: false,
+          link: `/task-board/${id}`,
+        },
+        data: { isRead: true },
+      });
+      if (marked.count > 0) {
+        const remaining = await prisma.notification.count({
+          where: { userId: ctx.userId, isRead: false },
+        });
+        SocketService.notifyUser(ctx.userId, 'unread_count', { unreadCount: remaining });
+      }
 
       return res.json({
         success: true,
@@ -455,16 +520,38 @@ export class TaskBoardController {
       );
       const canonicalTitle = titleRows[0];
 
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      let validProjectId: string | null = null;
+      if (rawProjectId) {
+        const proj = await prisma.project.findFirst({
+          where: {
+            id: rawProjectId,
+            OR: [
+              { creatorId: ctx.workspaceId },
+              { ownerId: ctx.workspaceId },
+              { creator: { adminId: ctx.workspaceId } },
+              { owner: { adminId: ctx.workspaceId } },
+            ],
+          },
+          select: { id: true },
+        });
+        if (!proj) {
+          return res.status(400).json({ success: false, error: { message: 'Selected project not found in your workspace' } });
+        }
+        validProjectId = proj.id;
+      }
+
       const primaryAssigneeId = cleanItems[0].assigneeId;
       const taskId = crypto.randomUUID();
       await prisma.$executeRawUnsafe(
         `INSERT INTO "TaskBoardTask"
-          ("id", "workspaceId", "titleId", "title", "priority", "status", "dueAt", "assignerId", "assigneeId")
-         VALUES ($1, $2, $3, $4, $5::"TaskBoardPriority", 'TO_DO'::"TaskBoardStatus", $6, $7, $8)`,
+          ("id", "workspaceId", "titleId", "title", "projectId", "priority", "status", "dueAt", "assignerId", "assigneeId")
+         VALUES ($1, $2, $3, $4, $5, $6::"TaskBoardPriority", 'TO_DO'::"TaskBoardStatus", $7, $8, $9)`,
         taskId,
         ctx.workspaceId,
         canonicalTitle.id,
         canonicalTitle.title,
+        validProjectId,
         priority,
         parsedDueAt,
         ctx.userId,
@@ -613,19 +700,19 @@ export class TaskBoardController {
             return res.status(403).json({ success: false, error: { message: 'Only this item’s assignee can mark it complete' } });
           }
           await prisma.$executeRawUnsafe(
-            `UPDATE "TaskBoardItem" SET "status" = 'REVIEW'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = $1`,
+            `UPDATE "TaskBoardItem" SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "approvedAt" = COALESCE("approvedAt", NOW()), "updatedAt" = NOW() WHERE "id" = $1`,
             target.id
           );
           itemMutated = true;
           historyAction = 'ITEM_MARKED_COMPLETE';
-          notifTitle = 'Item Ready for Review';
-          notifMessage = `${actorName} marked "${target.text}" in "${nextTitle}" ready for review.`;
+          notifTitle = 'Item Marked Complete';
+          notifMessage = `${actorName} marked "${target.text}" in "${nextTitle}" as completed.`;
         } else if (iAct === 'APPROVE') {
           if (!isAssigner) {
             return res.status(403).json({ success: false, error: { message: 'Only the creator can approve items' } });
           }
           await prisma.$executeRawUnsafe(
-            `UPDATE "TaskBoardItem" SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "updatedAt" = NOW() WHERE "id" = $1`,
+            `UPDATE "TaskBoardItem" SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "approvedAt" = COALESCE("approvedAt", NOW()), "updatedAt" = NOW() WHERE "id" = $1`,
             target.id
           );
           itemMutated = true;
@@ -636,6 +723,9 @@ export class TaskBoardController {
         } else if (iAct === 'REASSIGN') {
           if (!isAssigner) {
             return res.status(403).json({ success: false, error: { message: 'Only the creator can reassign items' } });
+          }
+          if (!target.isCompleted) {
+            return res.status(400).json({ success: false, error: { message: 'Only ticked checklist items can be reassigned' } });
           }
           const note = typeof body.itemAction.note === 'string' ? body.itemAction.note.trim() : '';
           if (!note) {
@@ -670,6 +760,7 @@ export class TaskBoardController {
                  "isCompleted" = false,
                  "isHighlighted" = true,
                  "completedAt" = NULL,
+                 "approvedAt" = NULL,
                  "reassignNote" = $1,
                  "assigneeId" = $2,
                  "updatedAt" = NOW()
@@ -719,23 +810,30 @@ export class TaskBoardController {
         }
         await prisma.$executeRawUnsafe(
           `UPDATE "TaskBoardItem"
-           SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
-           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
+           SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "updatedAt" = NOW()
+           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL)`,
           id,
           ctx.userId
         );
         itemMutated = true;
         nextManualStatusSetById = null;
         historyAction = 'MARKED_COMPLETE';
-        notifTitle = 'Task Ready for Review';
-        notifMessage = `${actorName} marked "${task.title}" ready for your review.`;
+        notifTitle = 'Items Marked Complete';
+        notifMessage = `${actorName} completed their items in "${task.title}".`;
       } else if (action === 'APPROVE') {
         if (!isAssigner) {
           return res.status(403).json({ success: false, error: { message: 'Only the assigner can approve this task' } });
         }
+        const allItemsCompleted = currentItems.length > 0 && currentItems.every((it: any) => it.isCompleted);
+        if (!allItemsCompleted) {
+          return res.status(400).json({
+            success: false,
+            error: { message: 'All checklist items must be ticked before approving the task as Completed' },
+          });
+        }
         await prisma.$executeRawUnsafe(
           `UPDATE "TaskBoardItem"
-           SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "updatedAt" = NOW()
+           SET "status" = 'COMPLETED'::"TaskBoardStatus", "isCompleted" = true, "isHighlighted" = false, "completedAt" = COALESCE("completedAt", NOW()), "approvedAt" = COALESCE("approvedAt", NOW()), "updatedAt" = NOW()
            WHERE "taskId" = $1`,
           id
         );
@@ -897,11 +995,14 @@ export class TaskBoardController {
         if ((target.status || 'TO_DO') === 'TO_DO' && !target.isCompleted) {
           return res.status(400).json({ success: false, error: { message: 'Please click Start before checking off this item' } });
         }
+        if (target.status === 'COMPLETED') {
+          return res.status(400).json({ success: false, error: { message: 'Completed items are locked and cannot be edited' } });
+        }
         const nextDone = !target.isCompleted;
         const nextItemStatus =
           nextDone && (target.status === 'TO_DO' || target.status === 'REASSIGNED')
             ? 'IN_PROGRESS'
-            : !nextDone && (target.status === 'COMPLETED' || target.status === 'REVIEW')
+            : !nextDone && target.status === 'REVIEW'
             ? 'IN_PROGRESS'
             : target.status || 'IN_PROGRESS';
 
@@ -917,11 +1018,35 @@ export class TaskBoardController {
           nextItemStatus,
           target.id
         );
+
+        let autoMovedToReview = false;
+        if (nextDone) {
+          const myItemsAfter = currentItems
+            .filter((it: any) => it.assigneeId === ctx.userId || (!it.assigneeId && isAssignee))
+            .map((it: any) => (it.id === target.id ? { ...it, isCompleted: true } : it));
+          if (myItemsAfter.length > 0 && myItemsAfter.every((it: any) => it.isCompleted)) {
+            await prisma.$executeRawUnsafe(
+              `UPDATE "TaskBoardItem"
+               SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
+               WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
+              id,
+              ctx.userId
+            );
+            autoMovedToReview = true;
+          }
+        }
+
         itemMutated = true;
         changedSummary.toggled = { text: target.text, completed: nextDone };
-        historyAction = nextDone ? 'ITEM_TICKED' : 'ITEM_UNTICKED';
-        notifTitle = nextDone ? 'Task Item Completed' : 'Task Item Unticked';
-        notifMessage = `${actorName} ${nextDone ? 'completed' : 'unticked'} "${target.text}" in "${nextTitle}".`;
+        historyAction = autoMovedToReview ? 'ITEM_TICKED' : nextDone ? 'ITEM_TICKED' : 'ITEM_UNTICKED';
+        notifTitle = autoMovedToReview
+          ? 'Task Ready for Review'
+          : nextDone
+          ? 'Task Item Completed'
+          : 'Task Item Unticked';
+        notifMessage = autoMovedToReview
+          ? `${actorName} ticked all checklist items in "${nextTitle}" (moved to In Review).`
+          : `${actorName} ${nextDone ? 'completed' : 'unticked'} "${target.text}" in "${nextTitle}".`;
       }
 
       if (body.addItem) {
@@ -1060,6 +1185,15 @@ export class TaskBoardController {
             error: { message: 'Only the assigner can set status to Completed or Reassigned' },
           });
         }
+        if (body.status === 'REVIEW' || body.status === 'COMPLETED') {
+          const allTicked = currentItems.length > 0 && currentItems.every((it: any) => it.isCompleted);
+          if (!allTicked) {
+            return res.status(400).json({
+              success: false,
+              error: { message: 'All checklist items must be ticked before marking the task as Review or Completed' },
+            });
+          }
+        }
         nextStatus = body.status;
         nextManualStatusSetById = ctx.userId;
         historyAction = 'STATUS_CHANGED';
@@ -1100,6 +1234,24 @@ export class TaskBoardController {
           id,
           nextAssigneeId
         );
+      }
+
+      // When the assigner approves the task, clear unread notifications for this task for the assigner
+      if (action === 'APPROVE') {
+        const cleared = await prisma.notification.updateMany({
+          where: {
+            userId: ctx.userId,
+            isRead: false,
+            link: `/task-board/${id}`,
+          },
+          data: { isRead: true },
+        });
+        if (cleared.count > 0) {
+          const remaining = await prisma.notification.count({
+            where: { userId: ctx.userId, isRead: false },
+          });
+          SocketService.notifyUser(ctx.userId, 'unread_count', { unreadCount: remaining });
+        }
       }
 
       // Write audit log
@@ -1226,7 +1378,7 @@ export class TaskBoardController {
       const task = rows[0];
 
       const itemRows = await prisma.$queryRawUnsafe<any[]>(
-        `SELECT "id", "assigneeId" FROM "TaskBoardItem" WHERE "taskId" = $1`,
+        `SELECT "id", "assigneeId", "status"::text AS "status" FROM "TaskBoardItem" WHERE "taskId" = $1`,
         id
       );
       const isAllowed =
@@ -1235,6 +1387,20 @@ export class TaskBoardController {
         itemRows.some((it: any) => it.assigneeId === ctx.userId);
       if (!isAllowed) {
         return res.status(403).json({ success: false, error: { message: 'Access denied' } });
+      }
+      const mySubmitItems = itemRows.filter(
+        (it: any) => it.assigneeId === ctx.userId || (!it.assigneeId && task.assigneeId === ctx.userId)
+      );
+      if (
+        task.status === 'COMPLETED' ||
+        (ctx.userId !== task.assignerId &&
+          mySubmitItems.length > 0 &&
+          mySubmitItems.every((it: any) => it.status === 'COMPLETED'))
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Completed tasks are locked and reports cannot be submitted' },
+        });
       }
 
       const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
@@ -1263,6 +1429,27 @@ export class TaskBoardController {
         JSON.stringify(cleanAttachments)
       );
 
+      // When an assignee submits a report, move their non-completed items to REVIEW and recompute task status
+      if (ctx.userId !== task.assignerId) {
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardItem"
+           SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
+           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
+          id,
+          ctx.userId
+        );
+        const refreshedItems = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1`,
+          id
+        );
+        const nextTaskStatus = computeTaskStatusFromItems(refreshedItems);
+        await prisma.$executeRawUnsafe(
+          `UPDATE "TaskBoardTask" SET "status" = $1::"TaskBoardStatus", "updatedAt" = NOW() WHERE "id" = $2`,
+          nextTaskStatus,
+          id
+        );
+      }
+
       const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
       await sendTaskNotification({
         recipientId: task.assignerId,
@@ -1279,6 +1466,123 @@ export class TaskBoardController {
     } catch (error: any) {
       console.error('[TaskBoardController.submitReport] Error:', error);
       return res.status(500).json({ success: false, error: { message: error?.message || 'Failed to submit report' } });
+    }
+  }
+
+  static async updateReport(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const reportId = String(req.params.reportId);
+
+      const taskRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (taskRows.length === 0) {
+        return res.status(404).json({ success: false, error: { message: 'Task not found' } });
+      }
+      if (taskRows[0].status === 'COMPLETED') {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Reports cannot be edited once the task is completed' },
+        });
+      }
+
+      const reportRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "submitterId" FROM "TaskBoardReport" WHERE "id" = $1 AND "taskId" = $2`,
+        reportId,
+        id
+      );
+      if (reportRows.length === 0) {
+        return res.status(404).json({ success: false, error: { message: 'Report not found' } });
+      }
+      if (reportRows[0].submitterId !== ctx.userId) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'Only the report submitter can edit this report' },
+        });
+      }
+
+      const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+      if (!summary) {
+        return res.status(400).json({ success: false, error: { message: 'Report summary is required' } });
+      }
+
+      const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+      const cleanAttachments = rawAttachments
+        .filter((a: any) => a && typeof a.fileUrl === 'string' && a.fileUrl.trim())
+        .map((a: any) => ({
+          fileUrl: String(a.fileUrl).trim(),
+          fileName: String(a.fileName || 'attachment').trim(),
+          fileSize: Number(a.fileSize || 0),
+          mimeType: String(a.mimeType || 'application/octet-stream'),
+        }));
+
+      await prisma.$executeRawUnsafe(
+        `UPDATE "TaskBoardReport" SET "summary" = $1, "attachments" = $2::jsonb WHERE "id" = $3`,
+        summary,
+        JSON.stringify(cleanAttachments),
+        reportId
+      );
+
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
+      return res.json({ success: true, data: { id: reportId } });
+    } catch (error: any) {
+      console.error('[TaskBoardController.updateReport] Error:', error);
+      return res.status(500).json({ success: false, error: { message: error?.message || 'Failed to update report' } });
+    }
+  }
+
+  static async deleteReport(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      await ensureTaskBoardSchema();
+
+      const id = String(req.params.id);
+      const reportId = String(req.params.reportId);
+
+      const taskRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1 AND "workspaceId" = $2`,
+        id,
+        ctx.workspaceId
+      );
+      if (taskRows.length === 0) {
+        return res.status(404).json({ success: false, error: { message: 'Task not found' } });
+      }
+      if (taskRows[0].status === 'COMPLETED') {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Reports cannot be deleted once the task is completed' },
+        });
+      }
+
+      const reportRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "submitterId" FROM "TaskBoardReport" WHERE "id" = $1 AND "taskId" = $2`,
+        reportId,
+        id
+      );
+      if (reportRows.length === 0) {
+        return res.status(404).json({ success: false, error: { message: 'Report not found' } });
+      }
+      if (reportRows[0].submitterId !== ctx.userId) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'Only the report submitter can delete this report' },
+        });
+      }
+
+      await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardReport" WHERE "id" = $1`, reportId);
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
+      return res.json({ success: true, message: 'Report deleted' });
+    } catch (error: any) {
+      console.error('[TaskBoardController.deleteReport] Error:', error);
+      return res.status(500).json({ success: false, error: { message: error?.message || 'Failed to delete report' } });
     }
   }
 

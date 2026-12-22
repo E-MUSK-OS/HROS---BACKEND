@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 import { prisma } from '../database/prisma';
 import { AuditService } from '../services/audit.service';
 import { SocketService } from '../services/socket.service';
@@ -212,8 +213,71 @@ export class ProjectController {
         }
       }
 
-      const totalTasks = project.tasks.length;
-      const completedTasks = project.tasks.filter((t) => t.status === TaskStatus.COMPLETED).length;
+      await ensureTaskBoardSchema();
+      const tbRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "title", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assigneeId", "createdAt"
+         FROM "TaskBoardTask"
+         WHERE "projectId" = $1
+         ORDER BY "createdAt" DESC`,
+        project.id
+      );
+
+      let mappedTbTasks: any[] = [];
+      if (tbRows.length > 0) {
+        const tbIds = tbRows.map((r) => r.id);
+        const tbItems = await prisma.$queryRawUnsafe<any[]>(
+          `SELECT "taskId", "assigneeId" FROM "TaskBoardItem" WHERE "taskId" = ANY($1::text[])`,
+          tbIds
+        );
+        const assigneeIds = Array.from(
+          new Set([
+            ...tbRows.map((r) => r.assigneeId),
+            ...tbItems.map((it) => it.assigneeId),
+          ].filter(Boolean))
+        );
+        const tbUsers = assigneeIds.length
+          ? await prisma.user.findMany({
+              where: { id: { in: assigneeIds } },
+              select: { id: true, fullName: true },
+            })
+          : [];
+        const tbUserMap = new Map(tbUsers.map((u) => [u.id, u]));
+        const mapTbSt = (s: string): TaskStatus => {
+          if (s === 'COMPLETED') return TaskStatus.COMPLETED;
+          if (s === 'REVIEW') return TaskStatus.IN_REVIEW;
+          if (s === 'IN_PROGRESS' || s === 'REASSIGNED') return TaskStatus.IN_PROGRESS;
+          return TaskStatus.TODO;
+        };
+
+        mappedTbTasks = tbRows.map((tb) => {
+          const itemsForTask = tbItems.filter((it) => it.taskId === tb.id);
+          const names = Array.from(
+            new Set(
+              itemsForTask
+                .map((it) => tbUserMap.get(it.assigneeId)?.fullName)
+                .filter(Boolean)
+            )
+          );
+          const primaryName = names.length > 0 ? names.join(', ') : tbUserMap.get(tb.assigneeId)?.fullName || 'Unassigned';
+          return {
+            id: tb.id,
+            isTaskBoard: true,
+            title: tb.title,
+            priority: tb.priority,
+            status: mapTbSt(tb.status),
+            dueDate: tb.dueAt,
+            createdAt: tb.createdAt,
+            assigneeId: tb.assigneeId,
+            assignee: { id: tb.assigneeId, fullName: primaryName },
+          };
+        });
+      }
+
+      const combinedTasks = [...project.tasks, ...mappedTbTasks].sort(
+        (a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      const totalTasks = combinedTasks.length;
+      const completedTasks = combinedTasks.filter((t: any) => t.status === TaskStatus.COMPLETED).length;
       const progress = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 
       res.json({
@@ -221,6 +285,7 @@ export class ProjectController {
         data: {
           project: {
             ...project,
+            tasks: combinedTasks,
             progress,
             totalTasks,
             completedTasks,

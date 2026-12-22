@@ -6,6 +6,7 @@ import { NotificationService } from '../services/notification.service';
 import { EmailService } from '../services/email.service';
 import { config } from '../config';
 import { CalendarController } from './calendar.controller';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 
 export class NotificationController {
   private static getUnreadWhere(userId: string, isSuperAdmin: boolean): any {
@@ -82,6 +83,9 @@ export class NotificationController {
       }
       announcementAnd.push({ reads: { none: { userId } } });
 
+      const workspaceId = role === 'ADMIN' ? userId : adminId;
+      await ensureTaskBoardSchema();
+
       const [
         groupedNotifs,
         unreadAnnouncements,
@@ -89,6 +93,9 @@ export class NotificationController {
         pendingApprovals,
         activeTodayReminders,
         unreadTaskBoard,
+        unreadTaskBoardReports,
+        activeLegacyTasksCount,
+        activeTbCardsRaw,
       ] = await Promise.all([
         prisma.notification.groupBy({
           by: ['type'],
@@ -118,17 +125,60 @@ export class NotificationController {
             userId,
             isRead: false,
             link: { startsWith: '/task-board' },
+          },
+        }),
+        prisma.notification.count({
+          where: {
+            userId,
+            isRead: false,
+            link: { startsWith: '/task-board' },
             type: {
               in: [
-                'TASK_ASSIGNED',
-                'TASK_REASSIGNED',
-                'DEADLINE_UPCOMING',
-                'TASK_OVERDUE',
-                'TASK_STATUS_CHANGED',
+                'REPORT_SUBMITTED',
+                'REPORT_APPROVED',
+                'REPORT_REJECTED',
+                'REPORT_CHANGES_REQUESTED',
               ],
             },
           },
         }),
+        isSuperAdmin
+          ? Promise.resolve(0)
+          : prisma.task.count({
+              where: {
+                status: { notIn: ['COMPLETED', 'CANCELLED'] },
+                ...(role === 'ADMIN'
+                  ? { OR: [{ creatorId: userId }, { creator: { adminId: userId } }] }
+                  : { OR: [{ assigneeId: userId }, { creatorId: userId }] }),
+              },
+            }),
+        isSuperAdmin || !workspaceId
+          ? Promise.resolve([{ cnt: 0 }])
+          : role === 'ADMIN'
+          ? prisma.$queryRawUnsafe<Array<{ cnt: number }>>(
+               `SELECT COUNT(*)::int AS cnt FROM (
+                 SELECT t."id"
+                 FROM "TaskBoardItem" i
+                 JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+                 WHERE t."workspaceId" = $1
+                 GROUP BY t."id", COALESCE(i."assigneeId", t."assigneeId")
+                 HAVING BOOL_AND(i."status" = 'COMPLETED'::"TaskBoardStatus") = false
+               ) sub`,
+              workspaceId
+            )
+          : prisma.$queryRawUnsafe<Array<{ cnt: number }>>(
+              `SELECT COUNT(*)::int AS cnt FROM (
+                 SELECT t."id"
+                 FROM "TaskBoardItem" i
+                 JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+                 WHERE t."workspaceId" = $1
+                   AND (t."assignerId" = $2 OR COALESCE(i."assigneeId", t."assigneeId") = $2)
+                 GROUP BY t."id", COALESCE(i."assigneeId", t."assigneeId")
+                 HAVING BOOL_AND(i."status" = 'COMPLETED'::"TaskBoardStatus") = false
+               ) sub`,
+              workspaceId,
+              userId
+            ),
       ]);
 
       const typeCounts = new Map<string, number>();
@@ -141,20 +191,14 @@ export class NotificationController {
 
       const sumTypes = (types: string[]) => types.reduce((acc, t) => acc + (typeCounts.get(t) || 0), 0);
 
-      const rawUnreadTasks = sumTypes([
-        'TASK_ASSIGNED',
-        'TASK_REASSIGNED',
-        'DEADLINE_UPCOMING',
-        'TASK_OVERDUE',
-        'TASK_STATUS_CHANGED',
-      ]);
-      const unreadTasks = Math.max(0, rawUnreadTasks - unreadTaskBoard);
-      const unreadReports = sumTypes([
+      const unreadTasks = Number(activeLegacyTasksCount || 0) + Number(activeTbCardsRaw?.[0]?.cnt || 0);
+      const rawUnreadReports = sumTypes([
         'REPORT_SUBMITTED',
         'REPORT_APPROVED',
         'REPORT_REJECTED',
         'REPORT_CHANGES_REQUESTED',
       ]);
+      const unreadReports = Math.max(0, rawUnreadReports - unreadTaskBoardReports);
       const unreadLeaves = sumTypes(['LEAVE_REQUEST', 'LEAVE_APPROVED', 'LEAVE_REJECTED']);
       const unreadCalendar = activeTodayReminders + sumTypes(['BIRTHDAY']);
       const unreadTeam = sumTypes(['USER_REGISTRATION', 'USER_APPROVED']);
@@ -335,6 +379,7 @@ export class NotificationController {
           NotificationType.DEADLINE_UPCOMING,
           NotificationType.TASK_OVERDUE,
           NotificationType.TASK_STATUS_CHANGED,
+          NotificationType.REPORT_SUBMITTED,
         ],
         reports: [
           NotificationType.REPORT_SUBMITTED,

@@ -140,8 +140,42 @@ export async function ensureTaskBoardSchema(): Promise<void> {
           CONSTRAINT "TaskBoardReport_pkey" PRIMARY KEY ("id"),
           CONSTRAINT "TaskBoardReport_taskId_fkey" FOREIGN KEY ("taskId") REFERENCES "TaskBoardTask"("id") ON DELETE CASCADE ON UPDATE CASCADE
         );`,
+        `ALTER TABLE "TaskBoardTask" ADD COLUMN IF NOT EXISTS "projectId" TEXT;`,
+        `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "approvedAt" TIMESTAMP(3);`,
+        `CREATE INDEX IF NOT EXISTS "TaskBoardTask_projectId_idx" ON "TaskBoardTask"("projectId");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardReport_taskId_idx" ON "TaskBoardReport"("taskId");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardReport_submitterId_idx" ON "TaskBoardReport"("submitterId");`,
+        `UPDATE "TaskBoardItem" i
+         SET "status" = 'REVIEW'::"TaskBoardStatus"
+         FROM "TaskBoardReport" r, "TaskBoardTask" t
+         WHERE r."taskId" = i."taskId"
+           AND t."id" = i."taskId"
+           AND r."submitterId" <> t."assignerId"
+           AND COALESCE(i."assigneeId", t."assigneeId") = r."submitterId"
+           AND i."status" IN ('TO_DO'::"TaskBoardStatus", 'IN_PROGRESS'::"TaskBoardStatus");`,
+        `UPDATE "TaskBoardItem" i
+         SET "status" = 'REVIEW'::"TaskBoardStatus"
+         WHERE i."status" = 'IN_PROGRESS'::"TaskBoardStatus"
+           AND i."isCompleted" = true
+           AND NOT EXISTS (
+             SELECT 1 FROM "TaskBoardItem" other
+             WHERE other."taskId" = i."taskId"
+               AND COALESCE(other."assigneeId", '') = COALESCE(i."assigneeId", '')
+               AND other."isCompleted" = false
+           );`,
+        `UPDATE "TaskBoardTask" t
+         SET "status" = 'REVIEW'::"TaskBoardStatus",
+             "updatedAt" = CURRENT_TIMESTAMP
+         WHERE t."status" = 'IN_PROGRESS'::"TaskBoardStatus"
+           AND EXISTS (
+             SELECT 1 FROM "TaskBoardItem" i
+             WHERE i."taskId" = t."id" AND i."status" = 'REVIEW'::"TaskBoardStatus"
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM "TaskBoardItem" i
+             WHERE i."taskId" = t."id"
+               AND i."status" NOT IN ('REVIEW'::"TaskBoardStatus", 'COMPLETED'::"TaskBoardStatus")
+           );`,
       ];
 
       for (const sql of statements) {
