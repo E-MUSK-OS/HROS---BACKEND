@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../database/prisma';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 import { TaskStatus, TaskPriority, ProjectStatus, ReportStatus, AccountStatus, Role, LeaveStatus } from '@prisma/client';
 
 export class AnalyticsController {
@@ -29,6 +30,111 @@ export class AnalyticsController {
       const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
       return doneDay > dueDay;
     }).length;
+  }
+
+  private static async getTaskBoardCardStats(opts: {
+    workspaceId?: string;
+    assigneeId?: string;
+    now: Date;
+    startOfDay: Date;
+    endOfDay: Date;
+  }) {
+    await ensureTaskBoardSchema();
+    const { workspaceId, assigneeId, now, startOfDay, endOfDay } = opts;
+    const conditions: string[] = ['1=1'];
+    const params: any[] = [];
+    let idx = 1;
+    if (workspaceId) {
+      conditions.push(`t."workspaceId" = $${idx++}`);
+      params.push(workspaceId);
+    }
+    if (assigneeId) {
+      conditions.push(`COALESCE(i."assigneeId", t."assigneeId") = $${idx++}`);
+      params.push(assigneeId);
+    }
+
+    const rows = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT t."id" AS "taskId", t."title", t."priority"::text AS "priority", t."dueAt", t."assignerId",
+              COALESCE(i."assigneeId", t."assigneeId") AS "cardAssigneeId",
+              i."status"::text AS "itemStatus", i."isCompleted", i."approvedAt", i."completedAt", i."updatedAt"
+       FROM "TaskBoardItem" i
+       JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+       WHERE ${conditions.join(' AND ')}`,
+      ...params
+    );
+
+    const groups = new Map<string, any[]>();
+    for (const r of rows) {
+      const key = `${r.taskId}:${r.cardAssigneeId || 'unassigned'}`;
+      const arr = groups.get(key) || [];
+      arr.push(r);
+      groups.set(key, arr);
+    }
+
+    const statusCounts = { TODO: 0, IN_PROGRESS: 0, IN_REVIEW: 0, COMPLETED: 0 };
+    const priorityCounts = { LOW: 0, MEDIUM: 0, HIGH: 0, URGENT: 0 };
+    const perUserCount = new Map<string, number>();
+    let total = 0;
+    let overdue = 0;
+    let dueToday = 0;
+    const activeCards: any[] = [];
+
+    for (const groupItems of groups.values()) {
+      const first = groupItems[0];
+      const isSelf = first.assignerId === first.cardAssigneeId;
+      const itemStatuses = groupItems.map((it) => {
+        const raw = it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+        if (raw === 'COMPLETED' && !isSelf && !it.approvedAt) return 'REVIEW';
+        return raw;
+      });
+      let cardStatus: 'TODO' | 'IN_PROGRESS' | 'IN_REVIEW' | 'COMPLETED' = 'TODO';
+      if (itemStatuses.every((s) => s === 'COMPLETED')) cardStatus = 'COMPLETED';
+      else if (itemStatuses.every((s) => s === 'REVIEW' || s === 'COMPLETED')) cardStatus = 'IN_REVIEW';
+      else if (itemStatuses.every((s) => s === 'TO_DO')) cardStatus = 'TODO';
+      else cardStatus = 'IN_PROGRESS';
+
+      total++;
+      statusCounts[cardStatus]++;
+      const pri = (first.priority || 'MEDIUM') as keyof typeof priorityCounts;
+      if (priorityCounts[pri] !== undefined) priorityCounts[pri]++;
+
+      if (first.cardAssigneeId) {
+        perUserCount.set(first.cardAssigneeId, (perUserCount.get(first.cardAssigneeId) || 0) + 1);
+      }
+
+      const due = first.dueAt ? new Date(first.dueAt) : null;
+      if (due) {
+        if (cardStatus !== 'COMPLETED') {
+          if (due < now) overdue++;
+          else if (due >= startOfDay && due <= endOfDay) dueToday++;
+        } else {
+          const latestDone = groupItems
+            .map((it) => it.completedAt || it.updatedAt)
+            .filter(Boolean)
+            .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0];
+          if (latestDone) {
+            const done = new Date(latestDone);
+            const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate()).getTime();
+            const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+            if (doneDay > dueDay) overdue++;
+          }
+        }
+      }
+
+      if (cardStatus !== 'COMPLETED') {
+        activeCards.push({
+          id: first.taskId,
+          title: first.title,
+          status: cardStatus,
+          priority: first.priority,
+          dueDate: first.dueAt,
+          project: null,
+          isTaskBoard: true,
+        });
+      }
+    }
+
+    return { total, statusCounts, priorityCounts, overdue, dueToday, perUserCount, activeCards };
   }
 
   // Admin Dashboard summary metrics (scoped to the Company Admin's workspace)
@@ -94,15 +200,16 @@ export class AnalyticsController {
         totalActiveUsers,
         pendingInvitations,
         activeProjects,
-        totalTasks,
-        overdueTasks,
-        tasksDueToday,
+        legacyTotalTasks,
+        legacyOverdueTasks,
+        legacyTasksDueToday,
         pendingReports,
         statusDistributionRaw,
         priorityDistributionRaw,
         topMembers,
         birthdays,
         upcomingHolidays,
+        tbStats,
       ] = await Promise.all([
         prisma.user.count({ where: userWhere }),
         prisma.invitation.count({ where: invitationWhere }),
@@ -128,12 +235,17 @@ export class AnalyticsController {
         }),
         prisma.user.findMany({
           where: isSuper
-            ? { status: AccountStatus.ACTIVE, role: Role.USER }
-            : { status: AccountStatus.ACTIVE, role: Role.USER, adminId },
+            ? { status: AccountStatus.ACTIVE, isSuperAdmin: false }
+            : {
+                status: AccountStatus.ACTIVE,
+                isSuperAdmin: false,
+                OR: [{ id: adminId }, { adminId }],
+              },
           select: {
             id: true,
             fullName: true,
             jobTitle: true,
+            role: true,
             avatarUrl: true,
             _count: {
               select: {
@@ -144,7 +256,7 @@ export class AnalyticsController {
           orderBy: {
             assignedTasks: { _count: 'desc' },
           },
-          take: 6,
+          take: 10,
         }),
         AnalyticsController.getWorkspaceBirthdays({
           adminId: isSuper ? undefined : adminId,
@@ -179,6 +291,12 @@ export class AnalyticsController {
           },
           orderBy: { startDate: 'asc' },
         }),
+        AnalyticsController.getTaskBoardCardStats({
+          workspaceId: isSuper ? undefined : adminId,
+          now,
+          startOfDay,
+          endOfDay,
+        }),
       ]);
 
       // Map grouped task distributions
@@ -192,17 +310,18 @@ export class AnalyticsController {
         priorityMap[item.priority] = item._count.priority;
       });
 
-      const completedTasks = statusMap[TaskStatus.COMPLETED] || 0;
-      const inReviewTasks = statusMap[TaskStatus.IN_REVIEW] || 0;
-      const todoCount = statusMap[TaskStatus.TODO] || 0;
-      const inProgressCount = statusMap[TaskStatus.IN_PROGRESS] || 0;
-      const blockedCount = statusMap[TaskStatus.BLOCKED] || 0;
-      const cancelledCount = statusMap[TaskStatus.CANCELLED] || 0;
+      const totalTasks = legacyTotalTasks + tbStats.total;
+      const overdueTasks = legacyOverdueTasks + tbStats.overdue;
+      const tasksDueToday = legacyTasksDueToday + tbStats.dueToday;
+      const completedTasks = (statusMap[TaskStatus.COMPLETED] || 0) + tbStats.statusCounts.COMPLETED;
+      const inReviewTasks = (statusMap[TaskStatus.IN_REVIEW] || 0) + tbStats.statusCounts.IN_REVIEW;
+      const todoCount = (statusMap[TaskStatus.TODO] || 0) + tbStats.statusCounts.TODO;
+      const inProgressCount = (statusMap[TaskStatus.IN_PROGRESS] || 0) + tbStats.statusCounts.IN_PROGRESS;
 
-      const lowPriority = priorityMap[TaskPriority.LOW] || 0;
-      const medPriority = priorityMap[TaskPriority.MEDIUM] || 0;
-      const highPriority = priorityMap[TaskPriority.HIGH] || 0;
-      const urgentPriority = priorityMap[TaskPriority.URGENT] || 0;
+      const lowPriority = (priorityMap[TaskPriority.LOW] || 0) + tbStats.priorityCounts.LOW;
+      const medPriority = (priorityMap[TaskPriority.MEDIUM] || 0) + tbStats.priorityCounts.MEDIUM;
+      const highPriority = (priorityMap[TaskPriority.HIGH] || 0) + tbStats.priorityCounts.HIGH;
+      const urgentPriority = (priorityMap[TaskPriority.URGENT] || 0) + tbStats.priorityCounts.URGENT;
 
       res.json({
         success: true,
@@ -231,13 +350,19 @@ export class AnalyticsController {
             HIGH: highPriority,
             URGENT: urgentPriority,
           },
-          workload: topMembers.map((m) => ({
-            id: m.id,
-            name: m.fullName,
-            title: m.jobTitle || 'Member',
-            avatar: m.avatarUrl,
-            taskCount: m._count.assignedTasks,
-          })),
+          workload: topMembers
+            .map((m) => ({
+              id: m.id,
+              name: m.fullName,
+              title:
+                m.role === Role.ADMIN &&
+                (!m.jobTitle || m.jobTitle === 'Team Member' || m.jobTitle === 'Member')
+                  ? 'Admin'
+                  : m.jobTitle || 'Member',
+              avatar: m.avatarUrl,
+              taskCount: m._count.assignedTasks + (tbStats.perUserCount.get(m.id) || 0),
+            }))
+            .sort((a, b) => b.taskCount - a.taskCount),
           birthdays,
           upcomingHolidays,
         },
@@ -258,15 +383,16 @@ export class AnalyticsController {
       endOfDay.setHours(23, 59, 59, 999);
 
       const [
-        assignedActiveTasks,
-        completedTasks,
-        overdueTasks,
-        tasksDueToday,
+        legacyAssignedActive,
+        legacyCompleted,
+        legacyOverdue,
+        legacyDueToday,
         pendingReports,
         projectMemberships,
         recentAnnouncements,
         unreadNotifications,
         assignedTasksList,
+        tbUserStats,
       ] = await Promise.all([
         prisma.task.count({
           where: {
@@ -325,7 +451,20 @@ export class AnalyticsController {
           orderBy: [{ priority: 'desc' }, { dueDate: 'asc' }],
           take: 5,
         }),
+        AnalyticsController.getTaskBoardCardStats({
+          assigneeId: userId,
+          now,
+          startOfDay,
+          endOfDay,
+        }),
       ]);
+
+      const assignedActiveTasks =
+        legacyAssignedActive + (tbUserStats.total - tbUserStats.statusCounts.COMPLETED);
+      const completedTasks = legacyCompleted + tbUserStats.statusCounts.COMPLETED;
+      const overdueTasks = legacyOverdue + tbUserStats.overdue;
+      const tasksDueToday = legacyDueToday + tbUserStats.dueToday;
+      const combinedUpcoming = [...tbUserStats.activeCards, ...assignedTasksList].slice(0, 5);
 
       // Birthday celebrations are restricted to Sub Admin panel only
       const birthdays = {
@@ -345,7 +484,7 @@ export class AnalyticsController {
             projectMemberships,
             unreadNotifications,
           },
-          upcomingTasks: assignedTasksList,
+          upcomingTasks: combinedUpcoming,
           recentAnnouncements,
           birthdays,
         },

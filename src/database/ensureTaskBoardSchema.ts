@@ -142,6 +142,7 @@ export async function ensureTaskBoardSchema(): Promise<void> {
         );`,
         `ALTER TABLE "TaskBoardTask" ADD COLUMN IF NOT EXISTS "projectId" TEXT;`,
         `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "approvedAt" TIMESTAMP(3);`,
+        `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "forwardHistory" JSONB NOT NULL DEFAULT '[]'::jsonb;`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardTask_projectId_idx" ON "TaskBoardTask"("projectId");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardReport_taskId_idx" ON "TaskBoardReport"("taskId");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardReport_submitterId_idx" ON "TaskBoardReport"("submitterId");`,
@@ -166,15 +167,34 @@ export async function ensureTaskBoardSchema(): Promise<void> {
         `UPDATE "TaskBoardTask" t
          SET "status" = 'REVIEW'::"TaskBoardStatus",
              "updatedAt" = CURRENT_TIMESTAMP
-         WHERE t."status" = 'IN_PROGRESS'::"TaskBoardStatus"
+         WHERE t."status" IN ('IN_PROGRESS'::"TaskBoardStatus", 'COMPLETED'::"TaskBoardStatus")
            AND EXISTS (
              SELECT 1 FROM "TaskBoardItem" i
-             WHERE i."taskId" = t."id" AND i."status" = 'REVIEW'::"TaskBoardStatus"
+             WHERE i."taskId" = t."id"
+               AND (
+                 i."status" = 'REVIEW'::"TaskBoardStatus"
+                 OR (
+                   i."status" = 'COMPLETED'::"TaskBoardStatus"
+                   AND i."approvedAt" IS NULL
+                   AND COALESCE(i."assigneeId", t."assigneeId", '') <> t."assignerId"
+                 )
+               )
            )
            AND NOT EXISTS (
              SELECT 1 FROM "TaskBoardItem" i
              WHERE i."taskId" = t."id"
                AND i."status" NOT IN ('REVIEW'::"TaskBoardStatus", 'COMPLETED'::"TaskBoardStatus")
+           );`,
+        `UPDATE "TaskBoardTask" t
+         SET "status" = 'REVIEW'::"TaskBoardStatus",
+             "updatedAt" = CURRENT_TIMESTAMP
+         WHERE t."status" = 'COMPLETED'::"TaskBoardStatus"
+           AND EXISTS (
+             SELECT 1 FROM "TaskBoardItem" i
+             WHERE i."taskId" = t."id"
+               AND i."status" IN ('REVIEW'::"TaskBoardStatus", 'COMPLETED'::"TaskBoardStatus")
+               AND i."approvedAt" IS NULL
+               AND COALESCE(i."assigneeId", t."assigneeId", '') <> t."assignerId"
            );`,
       ];
 

@@ -10,8 +10,21 @@ declare global {
 export const prisma =
   global.prisma ||
   new PrismaClient({
-    log: config.env === 'development' ? ['warn', 'error'] : ['error'],
+    log:
+      config.env === 'development'
+        ? [{ emit: 'event', level: 'query' }, 'warn', 'error']
+        : [{ emit: 'event', level: 'query' }, 'error'],
   });
+
+if (!(global as any).__prismaPerfAttached) {
+  (global as any).__prismaPerfAttached = true;
+  (prisma as any).$on('query', (e: any) => {
+    if (Number(e.duration) >= 80) {
+      const compactQuery = String(e.query || '').replace(/\s+/g, ' ').slice(0, 140);
+      console.log(`[PERF][DB] duration=${e.duration}ms query="${compactQuery}"`);
+    }
+  });
+}
 
 global.prisma = prisma;
 

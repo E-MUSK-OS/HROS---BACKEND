@@ -51,6 +51,20 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser(config.cookieSecret));
 
+// Temporary performance timing middleware (Step 1: Measure First)
+app.use('/api', (req, res, next) => {
+  const startNs = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+    if (durationMs >= 150 || req.originalUrl.includes('/conversations')) {
+      console.log(
+        `[PERF][API] ${req.method} ${req.originalUrl} status=${res.statusCode} duration=${durationMs.toFixed(1)}ms`
+      );
+    }
+  });
+  next();
+});
+
 // Request logging in development
 if (config.env === 'development') {
   app.use((req, res, next) => {

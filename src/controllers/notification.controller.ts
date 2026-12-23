@@ -92,10 +92,11 @@ export class NotificationController {
         unreadChatsRaw,
         pendingApprovals,
         activeTodayReminders,
-        unreadTaskBoard,
+        unreadTaskBoardNotifs,
         unreadTaskBoardReports,
         activeLegacyTasksCount,
         activeTbCardsRaw,
+        pendingTbApprovalsRaw,
       ] = await Promise.all([
         prisma.notification.groupBy({
           by: ['type'],
@@ -162,7 +163,10 @@ export class NotificationController {
                  JOIN "TaskBoardTask" t ON t."id" = i."taskId"
                  WHERE t."workspaceId" = $1
                  GROUP BY t."id", COALESCE(i."assigneeId", t."assigneeId")
-                 HAVING BOOL_AND(i."status" = 'COMPLETED'::"TaskBoardStatus") = false
+                 HAVING BOOL_AND(
+                   i."status" = 'COMPLETED'::"TaskBoardStatus"
+                   AND (COALESCE(i."assigneeId", t."assigneeId", '') = t."assignerId" OR i."approvedAt" IS NOT NULL)
+                 ) = false
                ) sub`,
               workspaceId
             )
@@ -174,8 +178,25 @@ export class NotificationController {
                  WHERE t."workspaceId" = $1
                    AND (t."assignerId" = $2 OR COALESCE(i."assigneeId", t."assigneeId") = $2)
                  GROUP BY t."id", COALESCE(i."assigneeId", t."assigneeId")
-                 HAVING BOOL_AND(i."status" = 'COMPLETED'::"TaskBoardStatus") = false
+                 HAVING BOOL_AND(
+                   i."status" = 'COMPLETED'::"TaskBoardStatus"
+                   AND (COALESCE(i."assigneeId", t."assigneeId", '') = t."assignerId" OR i."approvedAt" IS NOT NULL)
+                 ) = false
                ) sub`,
+              workspaceId,
+              userId
+            ),
+        isSuperAdmin || !workspaceId
+          ? Promise.resolve([{ cnt: 0 }])
+          : prisma.$queryRawUnsafe<Array<{ cnt: number }>>(
+              `SELECT COUNT(*)::int AS cnt
+               FROM "TaskBoardItem" i
+               JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+               WHERE t."workspaceId" = $1
+                 AND t."assignerId" = $2
+                 AND i."status" IN ('REVIEW'::"TaskBoardStatus", 'COMPLETED'::"TaskBoardStatus")
+                 AND i."approvedAt" IS NULL
+                 AND COALESCE(i."assigneeId", t."assigneeId", '') <> t."assignerId"`,
               workspaceId,
               userId
             ),
@@ -192,6 +213,8 @@ export class NotificationController {
       const sumTypes = (types: string[]) => types.reduce((acc, t) => acc + (typeCounts.get(t) || 0), 0);
 
       const unreadTasks = Number(activeLegacyTasksCount || 0) + Number(activeTbCardsRaw?.[0]?.cnt || 0);
+      const pendingTbApprovals = Number(pendingTbApprovalsRaw?.[0]?.cnt || 0);
+      const unreadTaskBoard = Math.max(Number(unreadTaskBoardNotifs || 0), pendingTbApprovals);
       const rawUnreadReports = sumTypes([
         'REPORT_SUBMITTED',
         'REPORT_APPROVED',

@@ -582,6 +582,7 @@ export class ConversationController {
         }
       }
 
+      const perfStart = Date.now();
       const message = await db.message.create({
         data: {
           conversationId: id,
@@ -615,14 +616,18 @@ export class ConversationController {
         },
       });
 
+      const afterCreate = Date.now();
+
       // Update conversation updatedAt
       await prisma.conversation.update({
         where: { id },
         data: { updatedAt: new Date() },
       });
+      const afterConvUpdate = Date.now();
 
       // Broadcast message to conversation room via Socket.IO
       SocketService.broadcastToConversation(id, 'new_message', message);
+      const afterSocket = Date.now();
 
       // Notify other members
       const otherMembers = await prisma.conversationMembership.findMany({
@@ -684,6 +689,11 @@ export class ConversationController {
             console.warn('[SendMessage] NotificationService.create error:', err);
           });
         })
+      );
+
+      const afterNotif = Date.now();
+      console.log(
+        `[PERF][CHAT_SEND] conv=${id} dbCreate=${afterCreate - perfStart}ms convUpdate=${afterConvUpdate - afterCreate}ms socket=${afterSocket - afterConvUpdate}ms notifAndPush=${afterNotif - afterSocket}ms total=${afterNotif - perfStart}ms`
       );
 
       res.status(201).json({

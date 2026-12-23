@@ -13,12 +13,21 @@ const VALID_STATUSES: TaskBoardStatus[] = ['TO_DO', 'IN_PROGRESS', 'REVIEW', 'RE
 const VALID_PRIORITIES: TaskBoardPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
 
 const TASK_COLS = `"id", "workspaceId", "titleId", "title", "projectId", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assignerId", "assigneeId", "reassignCount", "lastReassignNote", "manualStatusSetById", "createdAt", "updatedAt"`;
-const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "approvedAt", "createdAt", "updatedAt"`;
+const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "approvedAt", "forwardHistory", "createdAt", "updatedAt"`;
 const HISTORY_COLS = `"id", "taskId", "actorId", "action", "note", "changedItems", "fromStatus", "toStatus", "fromAssigneeId", "toAssigneeId", "createdAt"`;
 
-function computeTaskStatusFromItems(items: Array<{ status?: string; isCompleted?: boolean }>): TaskBoardStatus {
+function computeTaskStatusFromItems(
+  items: Array<{ status?: string; isCompleted?: boolean; approvedAt?: any; assigneeId?: string | null }>,
+  assignerId?: string
+): TaskBoardStatus {
   if (!items || items.length === 0) return 'TO_DO';
-  const statuses = items.map((it) => it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+  const statuses = items.map((it) => {
+    const raw = it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+    if (raw === 'COMPLETED' && !it.approvedAt && (!assignerId || it.assigneeId !== assignerId)) {
+      return 'REVIEW';
+    }
+    return raw;
+  });
   if (statuses.some((s) => s === 'REASSIGNED')) return 'REASSIGNED';
   if (statuses.every((s) => s === 'COMPLETED')) return 'COMPLETED';
   if (statuses.every((s) => s === 'REVIEW' || s === 'COMPLETED')) return 'REVIEW';
@@ -267,7 +276,10 @@ export class TaskBoardController {
         return res.status(403).json({ success: false, message: 'Only Admin can view all workspace tasks' });
       }
 
-      const conditions: string[] = [`"workspaceId" = $1`];
+      const conditions: string[] = [
+        `"workspaceId" = $1`,
+        `EXISTS (SELECT 1 FROM "TaskBoardItem" i WHERE i."taskId" = "TaskBoardTask"."id")`,
+      ];
       const params: any[] = [ctx.workspaceId];
       let idx = 2;
 
@@ -335,10 +347,22 @@ export class TaskBoardController {
           unreadCountMap.set(tid, (unreadCountMap.get(tid) || 0) + 1);
         }
       }
-      const withUnread = hydrated.map((t: any) => ({
-        ...t,
-        unreadNotificationCount: unreadCountMap.get(t.id) || 0,
-      }));
+      const withUnread = hydrated.map((t: any) => {
+        const notifCount = unreadCountMap.get(t.id) || 0;
+        const pendingApprovalCount =
+          t.assignerId === ctx.userId
+            ? (t.items || []).filter(
+                (it: any) =>
+                  (it.status === 'REVIEW' || it.status === 'COMPLETED') &&
+                  !it.approvedAt &&
+                  (it.assigneeId || t.assigneeId) !== t.assignerId
+              ).length
+            : 0;
+        return {
+          ...t,
+          unreadNotificationCount: Math.max(notifCount, pendingApprovalCount),
+        };
+      });
       return res.json({ success: true, data: withUnread });
     } catch (error) {
       console.error('[TaskBoardController.listTasks] Error:', error);
@@ -672,7 +696,9 @@ export class TaskBoardController {
 
       let itemMutated = false;
       let directRecipientId: string | null = null;
+      let skipNotification = false;
       let reassignedFromTo: { from: string; to: string; itemText: string } | null = null;
+      let forwardedInfo: { toId: string; toName: string; itemText: string; reason: string } | null = null;
 
       // 0. Per-item workflow actions (START / MARK_COMPLETE / APPROVE / REASSIGN)
       if (body.itemAction?.itemId && body.itemAction?.action) {
@@ -779,6 +805,80 @@ export class TaskBoardController {
           notifType = NotificationType.TASK_REASSIGNED;
           notifTitle = 'Item Reassigned';
           notifMessage = `${actorName} reassigned "${target.text}" in "${nextTitle}": ${note}`;
+        } else if (iAct === 'FORWARD') {
+          if (!isTargetAssignee) {
+            return res.status(403).json({ success: false, error: { message: 'Only this item’s current assignee can forward it' } });
+          }
+          if (target.status === 'COMPLETED') {
+            return res.status(400).json({ success: false, error: { message: 'Completed items cannot be forwarded' } });
+          }
+          const toUserId = typeof body.itemAction.assigneeId === 'string' ? body.itemAction.assigneeId.trim() : '';
+          const reason = typeof (body.itemAction.reason ?? body.itemAction.note) === 'string'
+            ? String(body.itemAction.reason ?? body.itemAction.note).trim()
+            : '';
+          if (!toUserId) {
+            return res.status(400).json({ success: false, error: { message: 'Please select a teammate to forward to' } });
+          }
+          if (!reason) {
+            return res.status(400).json({ success: false, error: { message: 'Please provide a reason for forwarding' } });
+          }
+          if (toUserId === ctx.userId) {
+            return res.status(400).json({ success: false, error: { message: 'You cannot forward an item to yourself' } });
+          }
+          if (toUserId === task.assignerId) {
+            return res.status(400).json({ success: false, error: { message: 'Cannot forward back to the original assigner' } });
+          }
+          const targetMember = await verifyWorkspaceMember(toUserId, ctx.workspaceId);
+          if (!targetMember) {
+            return res.status(400).json({ success: false, error: { message: 'Target teammate must belong to your workspace' } });
+          }
+
+          const existingHistory = Array.isArray(target.forwardHistory) ? target.forwardHistory : [];
+          const nextForwardHistory = [
+            ...existingHistory,
+            {
+              fromId: ctx.userId,
+              fromName: actorName,
+              toId: targetMember.id,
+              toName: targetMember.fullName,
+              reason,
+              at: new Date().toISOString(),
+            },
+          ];
+
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardItem"
+             SET "assigneeId" = $1,
+                 "forwardHistory" = $2::jsonb,
+                 "status" = 'TO_DO'::"TaskBoardStatus",
+                 "isCompleted" = false,
+                 "completedAt" = NULL,
+                 "approvedAt" = NULL,
+                 "updatedAt" = NOW()
+             WHERE "id" = $3`,
+            targetMember.id,
+            JSON.stringify(nextForwardHistory),
+            target.id
+          );
+
+          itemMutated = true;
+          if (nextAssigneeId === ctx.userId) {
+            nextAssigneeId = targetMember.id;
+          }
+          historyAction = 'ITEM_FORWARDED';
+          historyNote = reason;
+          changedSummary.forwarded = {
+            text: target.text,
+            from: actorName,
+            to: targetMember.fullName,
+            reason,
+          };
+          forwardedInfo = {
+            toId: targetMember.id,
+            toName: targetMember.fullName,
+            itemText: target.text,
+            reason,
+          };
         }
       }
 
@@ -795,6 +895,7 @@ export class TaskBoardController {
           ctx.userId
         );
         itemMutated = true;
+        if (isAssigner) skipNotification = true;
         nextManualStatusSetById = null;
         historyAction = 'STARTED';
         notifTitle = 'Task Started';
@@ -816,6 +917,7 @@ export class TaskBoardController {
           ctx.userId
         );
         itemMutated = true;
+        if (isAssigner) skipNotification = true;
         nextManualStatusSetById = null;
         historyAction = 'MARKED_COMPLETE';
         notifTitle = 'Items Marked Complete';
@@ -1019,34 +1121,18 @@ export class TaskBoardController {
           target.id
         );
 
-        let autoMovedToReview = false;
-        if (nextDone) {
-          const myItemsAfter = currentItems
-            .filter((it: any) => it.assigneeId === ctx.userId || (!it.assigneeId && isAssignee))
-            .map((it: any) => (it.id === target.id ? { ...it, isCompleted: true } : it));
-          if (myItemsAfter.length > 0 && myItemsAfter.every((it: any) => it.isCompleted)) {
-            await prisma.$executeRawUnsafe(
-              `UPDATE "TaskBoardItem"
-               SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
-               WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
-              id,
-              ctx.userId
-            );
-            autoMovedToReview = true;
+        itemMutated = true;
+        if (isAssigner) {
+          if (!target.assigneeId || target.assigneeId === ctx.userId) {
+            skipNotification = true;
+          } else {
+            directRecipientId = target.assigneeId;
           }
         }
-
-        itemMutated = true;
         changedSummary.toggled = { text: target.text, completed: nextDone };
-        historyAction = autoMovedToReview ? 'ITEM_TICKED' : nextDone ? 'ITEM_TICKED' : 'ITEM_UNTICKED';
-        notifTitle = autoMovedToReview
-          ? 'Task Ready for Review'
-          : nextDone
-          ? 'Task Item Completed'
-          : 'Task Item Unticked';
-        notifMessage = autoMovedToReview
-          ? `${actorName} ticked all checklist items in "${nextTitle}" (moved to In Review).`
-          : `${actorName} ${nextDone ? 'completed' : 'unticked'} "${target.text}" in "${nextTitle}".`;
+        historyAction = nextDone ? 'ITEM_TICKED' : 'ITEM_UNTICKED';
+        notifTitle = nextDone ? 'Task Item Completed' : 'Task Item Unticked';
+        notifMessage = `${actorName} ${nextDone ? 'completed' : 'unticked'} "${target.text}" in "${nextTitle}".`;
       }
 
       if (body.addItem) {
@@ -1155,6 +1241,12 @@ export class TaskBoardController {
         const target = currentItems.find((it: any) => it.id === body.deleteItemId);
         if (target) {
           await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardItem" WHERE "id" = $1`, target.id);
+          const remainingItems = currentItems.filter((it: any) => it.id !== target.id);
+          if (remainingItems.length === 0) {
+            await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
+            SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
+            return res.json({ success: true, data: { deleted: true } });
+          }
           itemMutated = true;
           directRecipientId = target.assigneeId || nextAssigneeId;
           changedSummary.deletedItem = target.text;
@@ -1170,7 +1262,7 @@ export class TaskBoardController {
           `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1`,
           id
         );
-        nextStatus = computeTaskStatusFromItems(refreshedItems);
+        nextStatus = computeTaskStatusFromItems(refreshedItems, task.assignerId);
         nextManualStatusSetById = null;
       }
 
@@ -1272,7 +1364,28 @@ export class TaskBoardController {
       );
 
       // Dispatch notifications (never to actor)
-      if (reassignedFromTo) {
+      if (forwardedInfo) {
+        await sendTaskNotification({
+          recipientId: forwardedInfo.toId,
+          actorId: ctx.userId,
+          title: 'Task Item Forwarded to You',
+          message: `${actorName} forwarded "${forwardedInfo.itemText}" in "${nextTitle}" to you: ${forwardedInfo.reason}`,
+          type: NotificationType.TASK_ASSIGNED,
+          taskId: id,
+          priority: nextPriority,
+        });
+        if (task.assignerId && task.assignerId !== ctx.userId && task.assignerId !== forwardedInfo.toId) {
+          await sendTaskNotification({
+            recipientId: task.assignerId,
+            actorId: ctx.userId,
+            title: 'Task Item Forwarded',
+            message: `${actorName} forwarded "${forwardedInfo.itemText}" in "${nextTitle}" to ${forwardedInfo.toName}: ${forwardedInfo.reason}`,
+            type: NotificationType.TASK_STATUS_CHANGED,
+            taskId: id,
+            priority: nextPriority,
+          });
+        }
+      } else if (reassignedFromTo) {
         await sendTaskNotification({
           recipientId: reassignedFromTo.from,
           actorId: ctx.userId,
@@ -1310,6 +1423,8 @@ export class TaskBoardController {
           taskId: id,
           priority: nextPriority,
         });
+      } else if (skipNotification) {
+        // Assigner acted on their own checklist item; do not spam other teammates
       } else if (isAssigner) {
         if (directRecipientId) {
           await sendTaskNotification({
@@ -1428,27 +1543,6 @@ export class TaskBoardController {
         summary,
         JSON.stringify(cleanAttachments)
       );
-
-      // When an assignee submits a report, move their non-completed items to REVIEW and recompute task status
-      if (ctx.userId !== task.assignerId) {
-        await prisma.$executeRawUnsafe(
-          `UPDATE "TaskBoardItem"
-           SET "status" = 'REVIEW'::"TaskBoardStatus", "updatedAt" = NOW()
-           WHERE "taskId" = $1 AND ("assigneeId" = $2 OR "assigneeId" IS NULL) AND "status" != 'COMPLETED'::"TaskBoardStatus"`,
-          id,
-          ctx.userId
-        );
-        const refreshedItems = await prisma.$queryRawUnsafe<any[]>(
-          `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1`,
-          id
-        );
-        const nextTaskStatus = computeTaskStatusFromItems(refreshedItems);
-        await prisma.$executeRawUnsafe(
-          `UPDATE "TaskBoardTask" SET "status" = $1::"TaskBoardStatus", "updatedAt" = NOW() WHERE "id" = $2`,
-          nextTaskStatus,
-          id
-        );
-      }
 
       const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
       await sendTaskNotification({
