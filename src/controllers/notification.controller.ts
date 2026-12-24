@@ -92,7 +92,7 @@ export class NotificationController {
         unreadChatsRaw,
         pendingApprovals,
         activeTodayReminders,
-        unreadTaskBoardNotifs,
+        unreadTaskBoardNotifsRaw,
         unreadTaskBoardReports,
         activeLegacyTasksCount,
         activeTbCardsRaw,
@@ -121,13 +121,26 @@ export class NotificationController {
             })
           : Promise.resolve(0),
         CalendarController.countActiveTodayReminders(userId).catch(() => 0),
-        prisma.notification.count({
-          where: {
-            userId,
-            isRead: false,
-            link: { startsWith: '/task-board' },
-          },
-        }),
+        isSuperAdmin || !workspaceId
+          ? Promise.resolve([{ cnt: 0 }])
+          : prisma.$queryRawUnsafe<Array<{ cnt: number }>>(
+              `SELECT COUNT(*)::int AS cnt
+               FROM "Notification" n
+               JOIN "TaskBoardTask" t ON n."link" = ('/task-board/' || t."id")
+               WHERE n."userId" = $1
+                 AND n."isRead" = false
+                 AND t."workspaceId" = $2
+                 AND (
+                   t."assignerId" = $1
+                   OR t."assigneeId" = $1
+                   OR EXISTS (
+                     SELECT 1 FROM "TaskBoardItem" i
+                     WHERE i."taskId" = t."id" AND i."assigneeId" = $1
+                   )
+                 )`,
+              userId,
+              workspaceId
+            ).catch(() => [{ cnt: 0 }]),
         prisma.notification.count({
           where: {
             userId,
@@ -214,7 +227,8 @@ export class NotificationController {
 
       const unreadTasks = Number(activeLegacyTasksCount || 0) + Number(activeTbCardsRaw?.[0]?.cnt || 0);
       const pendingTbApprovals = Number(pendingTbApprovalsRaw?.[0]?.cnt || 0);
-      const unreadTaskBoard = Math.max(Number(unreadTaskBoardNotifs || 0), pendingTbApprovals);
+      const unreadTaskBoardNotifs = Number((unreadTaskBoardNotifsRaw as any)?.[0]?.cnt || 0);
+      const unreadTaskBoard = Math.max(unreadTaskBoardNotifs, pendingTbApprovals);
       const rawUnreadReports = sumTypes([
         'REPORT_SUBMITTED',
         'REPORT_APPROVED',

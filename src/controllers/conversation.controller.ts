@@ -218,26 +218,28 @@ export class ConversationController {
       const id = req.params.id as string;
       const userId = req.user!.userId;
       const page = parseInt(req.query.page as string) || 1;
-      const limit = parseInt(req.query.limit as string) || 50;
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string) || 30));
 
-      // Verify conversation exists
-      const conversation = await prisma.conversation.findUnique({
-        where: { id },
-        select: { id: true },
-      });
+      // Verify conversation exists, membership, and other members in parallel
+      const [conversation, membership, otherMembers] = await Promise.all([
+        prisma.conversation.findUnique({
+          where: { id },
+          select: { id: true },
+        }),
+        db.conversationMembership.findFirst({
+          where: { conversationId: id, userId },
+          select: { id: true },
+        }),
+        prisma.conversationMembership.findMany({
+          where: { conversationId: id, userId: { not: userId } },
+          select: { userId: true, lastReadAt: true },
+        }),
+      ]);
 
       if (!conversation) {
         res.status(404).json({ success: false, error: { message: 'Conversation not found' } });
         return;
       }
-
-      // Verify membership
-      const membership = await db.conversationMembership.findFirst({
-        where: {
-          conversationId: id,
-          userId,
-        },
-      });
 
       const isPrivileged =
         req.user!.role === Role.ADMIN || Boolean(req.user!.isSuperAdmin);
@@ -314,12 +316,6 @@ export class ConversationController {
           })
           .catch(() => {}),
       ]);
-
-      // Fetch other members' lastReadAt to accurately flag messages as seen
-      const otherMembers = await prisma.conversationMembership.findMany({
-        where: { conversationId: id, userId: { not: userId } },
-        select: { userId: true, lastReadAt: true },
-      });
 
       if (updatedSeen.count > 0) {
         const seenPayload = {
@@ -504,13 +500,59 @@ export class ConversationController {
         return;
       }
 
-      // Verify membership
-      const membership = await db.conversationMembership.findFirst({
-        where: {
-          conversationId: id,
-          userId,
-        },
-      });
+      const perfStart = Date.now();
+      const shouldCheckDup = Boolean(cleanContent && !attachmentUrl && !(replyToId && typeof replyToId === 'string'));
+
+      // Verify membership, replyTo, and rapid-duplicate check in parallel
+      const [membership, originalReplyMessage, recentDuplicate] = await Promise.all([
+        db.conversationMembership.findFirst({
+          where: { conversationId: id, userId },
+          select: { id: true },
+        }),
+        replyToId && typeof replyToId === 'string'
+          ? db.message.findFirst({
+              where: { id: replyToId, conversationId: id },
+              include: {
+                sender: {
+                  select: { id: true, fullName: true, avatarUrl: true },
+                },
+              },
+            })
+          : Promise.resolve(null),
+        shouldCheckDup
+          ? db.message.findFirst({
+              where: {
+                conversationId: id,
+                senderId: userId,
+                content: cleanContent,
+                createdAt: { gte: new Date(Date.now() - 2000) },
+              },
+              include: {
+                sender: {
+                  select: { id: true, fullName: true, avatarUrl: true, role: true },
+                },
+                replyTo: {
+                  select: {
+                    id: true,
+                    content: true,
+                    attachmentUrl: true,
+                    isDeleted: true,
+                    sender: {
+                      select: { id: true, fullName: true, avatarUrl: true },
+                    },
+                  },
+                },
+                reactions: {
+                  include: {
+                    user: {
+                      select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, jobTitle: true },
+                    },
+                  },
+                },
+              },
+            })
+          : Promise.resolve(null),
+      ]);
 
       const isPrivileged =
         req.user!.role === Role.ADMIN || Boolean(req.user!.isSuperAdmin);
@@ -520,69 +562,15 @@ export class ConversationController {
         return;
       }
 
-      // Validate replyToId if provided
-      let validReplyToId: string | null = null;
-      let originalReplyMessage: any = null;
-      if (replyToId && typeof replyToId === 'string') {
-        originalReplyMessage = await db.message.findFirst({
-          where: { id: replyToId, conversationId: id },
-          include: {
-            sender: {
-              select: { id: true, fullName: true, avatarUrl: true },
-            },
-          },
+      const validReplyToId: string | null = originalReplyMessage ? originalReplyMessage.id : null;
+
+      if (recentDuplicate) {
+        res.status(200).json({
+          success: true,
+          data: { message: recentDuplicate, duplicate: true },
         });
-        if (originalReplyMessage) {
-          validReplyToId = originalReplyMessage.id;
-        }
+        return;
       }
-
-      // Prevent accidental rapid duplicate replies within 2 seconds
-      if (cleanContent && !attachmentUrl && !validReplyToId) {
-        const recentDuplicate = await db.message.findFirst({
-          where: {
-            conversationId: id,
-            senderId: userId,
-            content: cleanContent,
-            createdAt: {
-              gte: new Date(Date.now() - 2000),
-            },
-          },
-          include: {
-            sender: {
-              select: { id: true, fullName: true, avatarUrl: true, role: true },
-            },
-            replyTo: {
-              select: {
-                id: true,
-                content: true,
-                attachmentUrl: true,
-                isDeleted: true,
-                sender: {
-                  select: { id: true, fullName: true, avatarUrl: true },
-                },
-              },
-            },
-            reactions: {
-              include: {
-                user: {
-                  select: { id: true, fullName: true, avatarUrl: true, role: true, department: true, jobTitle: true },
-                },
-              },
-            },
-          },
-        });
-
-        if (recentDuplicate) {
-          res.status(200).json({
-            success: true,
-            data: { message: recentDuplicate, duplicate: true },
-          });
-          return;
-        }
-      }
-
-      const perfStart = Date.now();
       const message = await db.message.create({
         data: {
           conversationId: id,
@@ -618,87 +606,89 @@ export class ConversationController {
 
       const afterCreate = Date.now();
 
-      // Update conversation updatedAt
-      await prisma.conversation.update({
-        where: { id },
-        data: { updatedAt: new Date() },
-      });
-      const afterConvUpdate = Date.now();
-
-      // Broadcast message to conversation room via Socket.IO
+      // Broadcast message immediately to conversation room via Socket.IO
       SocketService.broadcastToConversation(id, 'new_message', message);
-      const afterSocket = Date.now();
-
-      // Notify other members
-      const otherMembers = await prisma.conversationMembership.findMany({
-        where: {
-          conversationId: id,
-          userId: { not: userId },
-        },
-        select: { userId: true },
-      });
-
-      const snippet = (cleanContent || 'Sent an attachment').substring(0, 100);
-
-      await Promise.all(
-        otherMembers.map((m) => {
-          // Direct socket delivery to recipient's private user channel
-          SocketService.notifyUser(m.userId, 'new_message', message);
-
-          const isReplyingToThisMember =
-            originalReplyMessage &&
-            originalReplyMessage.senderId === m.userId &&
-            originalReplyMessage.senderId !== userId;
-
-          const notifTitle = isReplyingToThisMember
-            ? `💬 ${req.user!.fullName} replied to your message`
-            : `💬 ${req.user!.fullName}`;
-
-          const notifMessage = isReplyingToThisMember
-            ? `"${(originalReplyMessage.content || 'attachment').substring(0, 30)}..." -> ${snippet}`
-            : snippet;
-
-          SocketService.notifyUser(m.userId, 'chat_notification', {
-            conversationId: id,
-            messageId: message.id,
-            senderId: userId,
-            senderName: req.user!.fullName,
-            senderAvatarUrl: message.sender?.avatarUrl || null,
-            snippet: notifMessage,
-            isReply: isReplyingToThisMember,
-          });
-
-          // Persist in-app notification, deliver Web Push, and sync unread counter
-          return NotificationService.create({
-            userId: m.userId,
-            actorId: userId,
-            title: notifTitle,
-            message: notifMessage,
-            type: NotificationType.CHAT_MESSAGE,
-            link: `/chat?c=${id}`,
-            priority: 'NORMAL',
-            metadata: {
-              conversationId: id,
-              messageId: message.id,
-              senderId: userId,
-              senderName: req.user!.fullName,
-              senderAvatarUrl: message.sender?.avatarUrl || null,
-              replyToId: validReplyToId,
-            },
-          }).catch((err) => {
-            console.warn('[SendMessage] NotificationService.create error:', err);
-          });
-        })
-      );
-
-      const afterNotif = Date.now();
-      console.log(
-        `[PERF][CHAT_SEND] conv=${id} dbCreate=${afterCreate - perfStart}ms convUpdate=${afterConvUpdate - afterCreate}ms socket=${afterSocket - afterConvUpdate}ms notifAndPush=${afterNotif - afterSocket}ms total=${afterNotif - perfStart}ms`
-      );
 
       res.status(201).json({
         success: true,
         data: { message },
+      });
+
+      // Run conversation timestamp update, direct user socket alerts, DB notifications, and Web Push in background
+      const senderFullName = req.user!.fullName;
+      setImmediate(async () => {
+        try {
+          const [, otherMembers] = await Promise.all([
+            prisma.conversation.update({
+              where: { id },
+              data: { updatedAt: new Date() },
+            }),
+            prisma.conversationMembership.findMany({
+              where: {
+                conversationId: id,
+                userId: { not: userId },
+              },
+              select: { userId: true },
+            }),
+          ]);
+
+          const snippet = (cleanContent || 'Sent an attachment').substring(0, 100);
+
+          await Promise.all(
+            otherMembers.map((m) => {
+              SocketService.notifyUser(m.userId, 'new_message', message);
+
+              const isReplyingToThisMember =
+                originalReplyMessage &&
+                originalReplyMessage.senderId === m.userId &&
+                originalReplyMessage.senderId !== userId;
+
+              const notifTitle = isReplyingToThisMember
+                ? `💬 ${senderFullName} replied to your message`
+                : `💬 ${senderFullName}`;
+
+              const notifMessage = isReplyingToThisMember
+                ? `"${(originalReplyMessage.content || 'attachment').substring(0, 30)}..." -> ${snippet}`
+                : snippet;
+
+              SocketService.notifyUser(m.userId, 'chat_notification', {
+                conversationId: id,
+                messageId: message.id,
+                senderId: userId,
+                senderName: senderFullName,
+                senderAvatarUrl: message.sender?.avatarUrl || null,
+                snippet: notifMessage,
+                isReply: isReplyingToThisMember,
+              });
+
+              return NotificationService.create({
+                userId: m.userId,
+                actorId: userId,
+                title: notifTitle,
+                message: notifMessage,
+                type: NotificationType.CHAT_MESSAGE,
+                link: `/chat?c=${id}`,
+                priority: 'NORMAL',
+                metadata: {
+                  conversationId: id,
+                  messageId: message.id,
+                  senderId: userId,
+                  senderName: senderFullName,
+                  senderAvatarUrl: message.sender?.avatarUrl || null,
+                  replyToId: validReplyToId,
+                },
+              }).catch((err) => {
+                console.warn('[SendMessage] NotificationService.create error:', err);
+              });
+            })
+          );
+
+          console.log(
+            `[PERF][CHAT_SEND] conv=${id} dbCreate=${afterCreate - perfStart}ms bgDone=${Date.now() - afterCreate}ms`
+          );
+        } catch (bgErr) {
+          console.warn('[SendMessage] background task error:', bgErr);
+        }
       });
     } catch (error) {
       next(error);

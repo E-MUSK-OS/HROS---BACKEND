@@ -133,6 +133,8 @@ export class TaskController {
       }
 
       const where: any = conditions.length > 0 ? { AND: conditions } : {};
+      const pageNum = Math.max(1, parseInt(req.query.page as string) || 1);
+      const limitNum = Math.min(200, Math.max(1, parseInt(req.query.limit as string) || 100));
 
       const tasks = await prisma.task.findMany({
         where,
@@ -158,6 +160,8 @@ export class TaskController {
           },
         },
         orderBy: [{ priority: 'desc' }, { dueDate: 'asc' }, { createdAt: 'desc' }],
+        skip: (pageNum - 1) * limitNum,
+        take: limitNum,
       });
 
       res.json({

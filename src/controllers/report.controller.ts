@@ -828,7 +828,7 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbDetailRows = await prisma.$queryRawUnsafe<any[]>(
         `SELECT i."id" AS "itemId", i."text" AS "itemText", i."remark", i."description", i."status"::text AS "itemStatus",
-                i."reassignNote", i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt",
+                i."reassignNote", i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt", i."allottedMinutes",
                 t."id" AS "taskBoardId", t."title" AS "taskTitle", t."priority"::text AS "priority",
                 t."dueAt", t."createdAt", t."assignerId", t."reassignCount"
          FROM "TaskBoardItem" i
@@ -837,6 +837,14 @@ export class ReportController {
          ORDER BY i."updatedAt" DESC`,
         userId
       );
+
+      const tbTimers = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "taskId", "startedAt", "endedAt", "accumulatedSeconds"
+         FROM "TaskBoardUserTimer"
+         WHERE "userId" = $1`,
+        userId
+      );
+      const tbTimerMap = new Map(tbTimers.map((tm) => [tm.taskId, tm]));
 
       const creatorIds = Array.from(
         new Set([...rawTasks.map((t) => t.creatorId), ...tbDetailRows.map((r) => r.assignerId)].filter(Boolean))
@@ -883,10 +891,34 @@ export class ReportController {
             .filter(Boolean)
             .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || first.createdAt;
 
+        const totalAllottedMinutes = groupItems.reduce((sum, it) => sum + (Number(it.allottedMinutes) || 0), 0);
+        let timelinessOverride: 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null = null;
+        if (totalAllottedMinutes > 0 && groupStatus === TaskStatus.COMPLETED) {
+          const timer = tbTimerMap.get(first.taskBoardId);
+          const baseSeconds = Number(timer?.accumulatedSeconds || 0);
+          const runningSeconds =
+            timer?.startedAt && !timer?.endedAt
+              ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
+              : 0;
+          const elapsedSeconds = baseSeconds + runningSeconds;
+          const allottedSeconds = totalAllottedMinutes * 60;
+          const completedAfterDue =
+            Boolean(first.dueAt && latestCompletedAt) &&
+            new Date(latestCompletedAt).getTime() > new Date(first.dueAt).getTime();
+          if (completedAfterDue || elapsedSeconds > allottedSeconds) {
+            timelinessOverride = 'OVERDUE';
+          } else if (allottedSeconds - elapsedSeconds <= 15 * 60) {
+            timelinessOverride = 'DUE';
+          } else {
+            timelinessOverride = 'BEFORE_DUE';
+          }
+        }
+
         return {
           id: first.taskBoardId,
           taskBoardId: first.taskBoardId,
           isTaskBoard: true,
+          timelinessOverride,
           title: first.taskTitle,
           description: groupItems.map((it) => it.itemText).filter(Boolean).join(', ') || null,
           status: groupStatus,

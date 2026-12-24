@@ -5,6 +5,7 @@ import { prisma } from '../database/prisma';
 import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 import { NotificationService } from '../services/notification.service';
 import { SocketService } from '../services/socket.service';
+import { scopedCache } from '../utils/memoryCache';
 
 type TaskBoardStatus = 'TO_DO' | 'IN_PROGRESS' | 'REVIEW' | 'REASSIGNED' | 'COMPLETED';
 type TaskBoardPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
@@ -13,7 +14,7 @@ const VALID_STATUSES: TaskBoardStatus[] = ['TO_DO', 'IN_PROGRESS', 'REVIEW', 'RE
 const VALID_PRIORITIES: TaskBoardPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
 
 const TASK_COLS = `"id", "workspaceId", "titleId", "title", "projectId", "priority"::text AS "priority", "status"::text AS "status", "dueAt", "assignerId", "assigneeId", "reassignCount", "lastReassignNote", "manualStatusSetById", "createdAt", "updatedAt"`;
-const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "completedAt", "approvedAt", "forwardHistory", "createdAt", "updatedAt"`;
+const ITEM_COLS = `"id", "taskId", "text", "description", "remark", "assigneeId", "status"::text AS "status", "reassignNote", "isCompleted", "isHighlighted", "position", "dueAt", "allottedMinutes", "completedAt", "approvedAt", "forwardHistory", "createdAt", "updatedAt"`;
 const HISTORY_COLS = `"id", "taskId", "actorId", "action", "note", "changedItems", "fromStatus", "toStatus", "fromAssigneeId", "toAssigneeId", "createdAt"`;
 
 function computeTaskStatusFromItems(
@@ -89,13 +90,18 @@ async function hydrateTasks(taskRows: any[]) {
   if (taskRows.length === 0) return [];
   const taskIds = taskRows.map((t) => t.id);
 
-  const [items, reportSubmitters] = await Promise.all([
+  const [items, reportSubmitters, timerRows] = await Promise.all([
     prisma.$queryRawUnsafe<any[]>(
       `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = ANY($1::text[]) ORDER BY "position" ASC, "createdAt" ASC`,
       taskIds
     ),
     prisma.$queryRawUnsafe<any[]>(
       `SELECT DISTINCT "taskId", "submitterId" FROM "TaskBoardReport" WHERE "taskId" = ANY($1::text[])`,
+      taskIds
+    ),
+    prisma.$queryRawUnsafe<any[]>(
+      `SELECT "id", "taskId", "userId", "startedAt", "endedAt", "accumulatedSeconds", "updatedAt"
+       FROM "TaskBoardUserTimer" WHERE "taskId" = ANY($1::text[])`,
       taskIds
     ),
   ]);
@@ -107,11 +113,13 @@ async function hydrateTasks(taskRows: any[]) {
     reportedByMap.set(r.taskId, arr);
   }
 
+  const timerUserIds = timerRows.map((tr: any) => tr.userId).filter(Boolean);
   const userIds = Array.from(
     new Set(
       [
         ...taskRows.flatMap((t) => [t.assignerId, t.assigneeId]),
         ...items.map((it) => it.assigneeId),
+        ...timerUserIds,
       ].filter(Boolean)
     )
   );
@@ -144,6 +152,14 @@ async function hydrateTasks(taskRows: any[]) {
     itemsMap.set(item.taskId, arr);
   }
 
+  const timersMap = new Map<string, any[]>();
+  for (const tr of timerRows) {
+    const arr = timersMap.get(tr.taskId) || [];
+    arr.push(tr);
+    timersMap.set(tr.taskId, arr);
+  }
+
+  const nowMs = Date.now();
   return taskRows.map((t) => {
     const taskItems = itemsMap.get(t.id) || [];
     const distinctAssigneesMap = new Map<string, any>();
@@ -154,6 +170,78 @@ async function hydrateTasks(taskRows: any[]) {
       distinctAssigneesMap.set(t.assigneeId, userMap.get(t.assigneeId));
     }
 
+    const taskTimers = timersMap.get(t.id) || [];
+    const allottedByUser = new Map<string, number>();
+    const itemsByUser = new Map<string, any[]>();
+    for (const it of taskItems) {
+      const uid = it.assigneeId || t.assigneeId;
+      if (!uid) continue;
+      const mins = Number(it.allottedMinutes || 0);
+      if (mins > 0) {
+        allottedByUser.set(uid, (allottedByUser.get(uid) || 0) + mins);
+      }
+      const list = itemsByUser.get(uid) || [];
+      list.push(it);
+      itemsByUser.set(uid, list);
+    }
+
+    const timerUserSet = new Set<string>([
+      ...Array.from(allottedByUser.keys()),
+      ...taskTimers.map((tr: any) => tr.userId),
+    ]);
+
+    const userTimers = Array.from(timerUserSet)
+      .map((uid) => {
+        const allottedMinutes = allottedByUser.get(uid) || 0;
+        const tr = taskTimers.find((x: any) => x.userId === uid) || null;
+        if (allottedMinutes <= 0 && !tr) return null;
+
+        const accSec = Number(tr?.accumulatedSeconds || 0);
+        const isRunning = Boolean(tr?.startedAt && !tr?.endedAt);
+        const runningSec =
+          isRunning && tr?.startedAt
+            ? Math.max(0, Math.floor((nowMs - new Date(tr.startedAt).getTime()) / 1000))
+            : 0;
+        const elapsedSeconds = accSec + runningSec;
+        const allottedSeconds = allottedMinutes * 60;
+
+        const userItems = itemsByUser.get(uid) || [];
+        const allDone =
+          userItems.length > 0 &&
+          userItems.every(
+            (it: any) =>
+              it.isCompleted || it.status === 'COMPLETED' || it.status === 'REVIEW'
+          );
+
+        let result: 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null = null;
+        if (allottedSeconds > 0 && (tr?.startedAt || accSec > 0 || allDone)) {
+          const endCheckMs = tr?.endedAt ? new Date(tr.endedAt).getTime() : nowMs;
+          const dueMs = new Date(t.dueAt).getTime();
+          if (elapsedSeconds > allottedSeconds || (!isNaN(dueMs) && endCheckMs > dueMs)) {
+            result = 'OVERDUE';
+          } else if (allottedSeconds - elapsedSeconds <= 15 * 60) {
+            result = 'DUE';
+          } else {
+            result = 'BEFORE_DUE';
+          }
+        }
+
+        const uInfo = userMap.get(uid);
+        return {
+          userId: uid,
+          userName: uInfo?.name || 'Teammate',
+          allottedMinutes,
+          startedAt: tr?.startedAt || null,
+          endedAt: tr?.endedAt || null,
+          accumulatedSeconds: accSec,
+          elapsedSeconds,
+          isRunning,
+          allDone,
+          result,
+        };
+      })
+      .filter(Boolean);
+
     return {
       ...t,
       project: t.projectId ? projectMap.get(t.projectId) || null : null,
@@ -161,6 +249,7 @@ async function hydrateTasks(taskRows: any[]) {
       assignee: userMap.get(t.assigneeId) || null,
       assignees: Array.from(distinctAssigneesMap.values()),
       reportedByUserIds: reportedByMap.get(t.id) || [],
+      userTimers,
       items: taskItems,
     };
   });
@@ -213,13 +302,15 @@ export class TaskBoardController {
             ctx.workspaceId,
             `%${q}%`
           )
-        : await prisma.$queryRawUnsafe<any[]>(
-            `SELECT "id", "title", "normalizedTitle", "createdAt"
-             FROM "TaskBoardTitle"
-             WHERE "workspaceId" = $1
-             ORDER BY "title" ASC
-             LIMIT 100`,
-            ctx.workspaceId
+        : await scopedCache.getOrSet(`tb:${ctx.workspaceId}:titles`, 30_000, () =>
+            prisma.$queryRawUnsafe<any[]>(
+              `SELECT "id", "title", "normalizedTitle", "createdAt"
+               FROM "TaskBoardTitle"
+               WHERE "workspaceId" = $1
+               ORDER BY "title" ASC
+               LIMIT 100`,
+              ctx.workspaceId
+            )
           );
 
       return res.json({ success: true, data: rows });
@@ -233,27 +324,122 @@ export class TaskBoardController {
     try {
       const ctx = getWorkspaceContext(req, res);
       if (!ctx) return;
+      await ensureTaskBoardSchema();
 
-      const users = await prisma.user.findMany({
-        where: {
-          status: 'ACTIVE',
-          isSuperAdmin: false,
-          OR: [{ id: ctx.workspaceId }, { adminId: ctx.workspaceId }],
-        },
-        select: {
-          id: true,
-          fullName: true,
-          email: true,
-          role: true,
-          isSupervisor: true,
-          department: true,
-        },
-        orderBy: { fullName: 'asc' },
+      const enriched = await scopedCache.getOrSet(`tb:${ctx.workspaceId}:assignees`, 15_000, async () => {
+        const [users, itemRows] = await Promise.all([
+          prisma.user.findMany({
+            where: {
+              status: 'ACTIVE',
+              isSuperAdmin: false,
+              OR: [{ id: ctx.workspaceId }, { adminId: ctx.workspaceId }],
+            },
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              role: true,
+              isSupervisor: true,
+              department: true,
+            },
+            orderBy: { fullName: 'asc' },
+          }),
+          prisma.$queryRawUnsafe<any[]>(
+            `SELECT t."id" AS "taskId", t."title", t."priority"::text AS "priority", t."dueAt", t."assignerId",
+                    COALESCE(i."assigneeId", t."assigneeId") AS "assigneeId",
+                    i."status"::text AS "itemStatus", i."isCompleted", i."approvedAt"
+             FROM "TaskBoardItem" i
+             JOIN "TaskBoardTask" t ON t."id" = i."taskId"
+             WHERE t."workspaceId" = $1`,
+            ctx.workspaceId
+          ),
+        ]);
+
+        // Group items by (assigneeId, taskId) so each task is counted at most once per person
+        const byUserTask = new Map<string, Map<string, any[]>>();
+        for (const r of itemRows) {
+          if (!r.assigneeId) continue;
+          let userMap = byUserTask.get(r.assigneeId);
+          if (!userMap) {
+            userMap = new Map();
+            byUserTask.set(r.assigneeId, userMap);
+          }
+          const arr = userMap.get(r.taskId) || [];
+          arr.push(r);
+          userMap.set(r.taskId, arr);
+        }
+
+        const nowMs = Date.now();
+        return users.map((u: any) => {
+          const taskMap = byUserTask.get(u.id);
+          let toDo = 0;
+          let inProgress = 0;
+          let review = 0;
+          const pendingTasks: Array<{
+            id: string;
+            title: string;
+            status: string;
+            priority: string;
+            dueAt: string;
+            isOverdue: boolean;
+          }> = [];
+
+          if (taskMap) {
+            for (const [taskId, items] of taskMap.entries()) {
+              const first = items[0];
+              const activeItems = items.filter((it) => {
+                const raw = it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+                return !it.isCompleted && raw !== 'COMPLETED' && raw !== 'REVIEW';
+              });
+
+              if (activeItems.length === 0) {
+                continue;
+              }
+
+              const statuses = activeItems.map((it) => it.itemStatus || 'TO_DO');
+              let effectiveStatus = 'IN_PROGRESS';
+              if (statuses.some((s) => s === 'REASSIGNED')) {
+                effectiveStatus = 'REASSIGNED';
+                inProgress++;
+              } else if (statuses.every((s) => s === 'TO_DO')) {
+                effectiveStatus = 'TO_DO';
+                toDo++;
+              } else {
+                effectiveStatus = 'IN_PROGRESS';
+                inProgress++;
+              }
+
+              const dueDate = new Date(first.dueAt);
+              pendingTasks.push({
+                id: taskId,
+                title: first.title,
+                status: effectiveStatus,
+                priority: first.priority,
+                dueAt: dueDate.toISOString(),
+                isOverdue: !isNaN(dueDate.getTime()) && dueDate.getTime() < nowMs,
+              });
+            }
+          }
+
+          pendingTasks.sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime());
+
+          return {
+            ...u,
+            name: u.fullName,
+            workload: {
+              totalPending: pendingTasks.length,
+              toDo,
+              inProgress,
+              review,
+              pendingTasks,
+            },
+          };
+        });
       });
 
       return res.json({
         success: true,
-        data: users.map((u: any) => ({ ...u, name: u.fullName })),
+        data: enriched,
       });
     } catch (error) {
       console.error('[TaskBoardController.listAssignees] Error:', error);
@@ -488,7 +674,7 @@ export class TaskBoardController {
         return res.status(400).json({ success: false, error: { message: 'At least one checklist item is required' } });
       }
 
-      const cleanItems: Array<{ text: string; remark: string | null; assigneeId: string }> = [];
+      const cleanItems: Array<{ text: string; remark: string | null; assigneeId: string; dueAt: Date | null; allottedMinutes: number | null }> = [];
       for (const rawItem of items) {
         const text = typeof rawItem === 'string' ? rawItem.trim() : String(rawItem?.text || '').trim();
         const remarkRaw =
@@ -500,6 +686,17 @@ export class TaskBoardController {
             : typeof assigneeId === 'string'
             ? assigneeId.trim()
             : '';
+        let itemDueAt: Date | null = null;
+        if (typeof rawItem === 'object' && rawItem?.dueAt) {
+          const d = new Date(rawItem.dueAt);
+          if (!isNaN(d.getTime())) itemDueAt = d;
+        }
+        const rawAllotted = typeof rawItem === 'object' ? Number(rawItem?.allottedMinutes) : NaN;
+        if (Number.isFinite(rawAllotted) && rawAllotted > 720) {
+          return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
+        }
+        const allottedMinutes =
+          Number.isFinite(rawAllotted) && rawAllotted > 0 ? Math.min(720, Math.round(rawAllotted)) : null;
 
         if (!text) {
           return res.status(400).json({ success: false, error: { message: 'Every checklist item must have text' } });
@@ -507,7 +704,7 @@ export class TaskBoardController {
         if (!itemAssigneeId) {
           return res.status(400).json({ success: false, error: { message: `Please select an assignee for "${text}"` } });
         }
-        cleanItems.push({ text, remark, assigneeId: itemAssigneeId });
+        cleanItems.push({ text, remark, assigneeId: itemAssigneeId, dueAt: itemDueAt, allottedMinutes });
       }
 
       // Verify all distinct assignees belong to this workspace (and none is Master Admin)
@@ -585,13 +782,15 @@ export class TaskBoardController {
       for (let i = 0; i < cleanItems.length; i++) {
         await prisma.$executeRawUnsafe(
           `INSERT INTO "TaskBoardItem"
-            ("id", "taskId", "text", "description", "remark", "assigneeId", "status", "isCompleted", "isHighlighted", "position")
-           VALUES ($1, $2, $3, $4, $4, $5, 'TO_DO'::"TaskBoardStatus", false, false, $6)`,
+            ("id", "taskId", "text", "description", "remark", "assigneeId", "dueAt", "allottedMinutes", "status", "isCompleted", "isHighlighted", "position")
+           VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 'TO_DO'::"TaskBoardStatus", false, false, $8)`,
           crypto.randomUUID(),
           taskId,
           cleanItems[i].text,
           cleanItems[i].remark,
           cleanItems[i].assigneeId,
+          cleanItems[i].dueAt,
+          cleanItems[i].allottedMinutes,
           i
         );
       }
@@ -632,6 +831,7 @@ export class TaskBoardController {
         });
       }
 
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId });
 
       const createdRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, taskId);
@@ -640,6 +840,81 @@ export class TaskBoardController {
     } catch (error) {
       console.error('[TaskBoardController.createTask] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to create task' });
+    }
+  }
+
+  private static async syncTaskBoardUserTimers(taskId: string) {
+    const items = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT "assigneeId", "allottedMinutes", "status"::text AS "status", "isCompleted"
+       FROM "TaskBoardItem"
+       WHERE "taskId" = $1`,
+      taskId
+    );
+
+    const byUser = new Map<string, any[]>();
+    for (const it of items) {
+      if (!it.assigneeId) continue;
+      const arr = byUser.get(it.assigneeId) || [];
+      arr.push(it);
+      byUser.set(it.assigneeId, arr);
+    }
+
+    for (const [userId, userItems] of byUser.entries()) {
+      const totalAllotted = userItems.reduce((sum, it) => sum + (Number(it.allottedMinutes) || 0), 0);
+      if (totalAllotted <= 0) continue;
+
+      const hasStarted = userItems.some(
+        (it) => it.status === 'IN_PROGRESS' || it.status === 'COMPLETED' || it.status === 'REVIEW'
+      );
+      const allCompleted =
+        userItems.length > 0 &&
+        userItems.every((it) => it.isCompleted || it.status === 'COMPLETED' || it.status === 'REVIEW');
+
+      const existing = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "id", "startedAt", "endedAt", "accumulatedSeconds"
+         FROM "TaskBoardUserTimer"
+         WHERE "taskId" = $1 AND "userId" = $2`,
+        taskId,
+        userId
+      );
+
+      if (existing.length === 0) {
+        if (hasStarted) {
+          await prisma.$executeRawUnsafe(
+            `INSERT INTO "TaskBoardUserTimer"
+              ("id", "taskId", "userId", "startedAt", "endedAt", "accumulatedSeconds")
+             VALUES ($1, $2, $3, NOW(), ${allCompleted ? 'NOW()' : 'NULL'}, 0)`,
+            crypto.randomUUID(),
+            taskId,
+            userId
+          );
+        }
+      } else {
+        const timer = existing[0];
+        if (timer.startedAt && !timer.endedAt) {
+          if (allCompleted) {
+            const elapsed = Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000));
+            await prisma.$executeRawUnsafe(
+              `UPDATE "TaskBoardUserTimer"
+               SET "accumulatedSeconds" = COALESCE("accumulatedSeconds", 0) + $1,
+                   "endedAt" = NOW(),
+                   "updatedAt" = NOW()
+               WHERE "id" = $2`,
+              elapsed,
+              timer.id
+            );
+          }
+        } else if (!allCompleted && userItems.some((it) => it.status === 'IN_PROGRESS')) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE "TaskBoardUserTimer"
+             SET "startedAt" = NOW(),
+                 "endedAt" = NULL,
+                 "updatedAt" = NOW()
+             WHERE "id" = $1`,
+            timer.id
+          );
+        }
+      }
     }
   }
 
@@ -845,6 +1120,30 @@ export class TaskBoardController {
               at: new Date().toISOString(),
             },
           ];
+
+          // Freeze forwarder's running timer so their elapsed time is preserved
+          const forwarderTimers = await prisma.$queryRawUnsafe<any[]>(
+            `SELECT "id", "startedAt", "endedAt"
+             FROM "TaskBoardUserTimer"
+             WHERE "taskId" = $1 AND "userId" = $2`,
+            id,
+            ctx.userId
+          );
+          if (forwarderTimers.length > 0 && forwarderTimers[0].startedAt && !forwarderTimers[0].endedAt) {
+            const elapsed = Math.max(
+              0,
+              Math.floor((Date.now() - new Date(forwarderTimers[0].startedAt).getTime()) / 1000)
+            );
+            await prisma.$executeRawUnsafe(
+              `UPDATE "TaskBoardUserTimer"
+               SET "accumulatedSeconds" = COALESCE("accumulatedSeconds", 0) + $1,
+                   "endedAt" = NOW(),
+                   "updatedAt" = NOW()
+               WHERE "id" = $2`,
+              elapsed,
+              forwarderTimers[0].id
+            );
+          }
 
           await prisma.$executeRawUnsafe(
             `UPDATE "TaskBoardItem"
@@ -1160,18 +1459,32 @@ export class TaskBoardController {
           return res.status(400).json({ success: false, error: { message: 'Item assignee must belong to your workspace' } });
         }
 
+        let itemDueAt: Date | null = null;
+        if (typeof body.addItem === 'object' && body.addItem?.dueAt) {
+          const d = new Date(body.addItem.dueAt);
+          if (!isNaN(d.getTime())) itemDueAt = d;
+        }
+        const rawAddAllotted = typeof body.addItem === 'object' ? Number(body.addItem?.allottedMinutes) : NaN;
+        if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 720) {
+          return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
+        }
+        const itemAllottedMinutes =
+          Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 ? Math.min(720, Math.round(rawAddAllotted)) : null;
+
         if (text) {
           const isFinishedTask = task.status === 'REVIEW' || task.status === 'COMPLETED';
           const initialItemStatus = isFinishedTask ? 'REASSIGNED' : 'TO_DO';
           await prisma.$executeRawUnsafe(
             `INSERT INTO "TaskBoardItem"
-              ("id", "taskId", "text", "description", "remark", "assigneeId", "status", "isCompleted", "isHighlighted", "position")
-             VALUES ($1, $2, $3, $4, $4, $5, $6::"TaskBoardStatus", false, $7, $8)`,
+              ("id", "taskId", "text", "description", "remark", "assigneeId", "dueAt", "allottedMinutes", "status", "isCompleted", "isHighlighted", "position")
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8::"TaskBoardStatus", false, $9, $10)`,
             crypto.randomUUID(),
             id,
             text,
             remark,
             itemAssigneeId,
+            itemDueAt,
+            itemAllottedMinutes,
             initialItemStatus,
             isFinishedTask,
             currentItems.length
@@ -1244,8 +1557,13 @@ export class TaskBoardController {
           const remainingItems = currentItems.filter((it: any) => it.id !== target.id);
           if (remainingItems.length === 0) {
             await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
-            SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
-            return res.json({ success: true, data: { deleted: true } });
+            await prisma.notification.updateMany({
+              where: { isRead: false, link: `/task-board/${id}` },
+              data: { isRead: true },
+            });
+            scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
+      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
+            return res.json({ success: true, message: 'Task deleted', data: { deleted: true } });
           }
           itemMutated = true;
           directRecipientId = target.assigneeId || nextAssigneeId;
@@ -1271,20 +1589,18 @@ export class TaskBoardController {
         if (!VALID_STATUSES.includes(body.status)) {
           return res.status(400).json({ success: false, error: { message: 'Invalid status' } });
         }
-        if (!isAssigner && (body.status === 'COMPLETED' || body.status === 'REASSIGNED')) {
+        if (!isAssigner) {
           return res.status(403).json({
             success: false,
-            error: { message: 'Only the assigner can set status to Completed or Reassigned' },
+            error: { message: 'Only the assigner can change task status manually' },
           });
         }
-        if (body.status === 'REVIEW' || body.status === 'COMPLETED') {
-          const allTicked = currentItems.length > 0 && currentItems.every((it: any) => it.isCompleted);
-          if (!allTicked) {
-            return res.status(400).json({
-              success: false,
-              error: { message: 'All checklist items must be ticked before marking the task as Review or Completed' },
-            });
-          }
+        const allTicked = currentItems.length > 0 && currentItems.every((it: any) => it.isCompleted);
+        if (!allTicked) {
+          return res.status(400).json({
+            success: false,
+            error: { message: 'All checklist items must be ticked before changing task status manually' },
+          });
         }
         nextStatus = body.status;
         nextManualStatusSetById = ctx.userId;
@@ -1318,6 +1634,8 @@ export class TaskBoardController {
         nextManualStatusSetById,
         id
       );
+
+      await TaskBoardController.syncTaskBoardUserTimers(id);
 
       // If reassigned on same dueAt, clear prior non-overdue reminder logs so reminders restart cleanly
       if (nextStatus === 'REASSIGNED' && task.status !== 'REASSIGNED') {
@@ -1464,6 +1782,7 @@ export class TaskBoardController {
         });
       }
 
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
 
       const updatedRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, id);
@@ -1555,6 +1874,7 @@ export class TaskBoardController {
         priority: task.priority,
       });
 
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
       return res.status(201).json({ success: true, data: { id: reportId } });
     } catch (error: any) {
@@ -1624,6 +1944,7 @@ export class TaskBoardController {
         reportId
       );
 
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
       return res.json({ success: true, data: { id: reportId } });
     } catch (error: any) {
@@ -1672,6 +1993,7 @@ export class TaskBoardController {
       }
 
       await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardReport" WHERE "id" = $1`, reportId);
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
       return res.json({ success: true, message: 'Report deleted' });
     } catch (error: any) {
@@ -1700,6 +2022,11 @@ export class TaskBoardController {
       }
 
       await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
+      await prisma.notification.updateMany({
+        where: { isRead: false, link: `/task-board/${id}` },
+        data: { isRead: true },
+      });
+      scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
       return res.json({ success: true, message: 'Task deleted' });
     } catch (error) {

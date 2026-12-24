@@ -316,6 +316,9 @@ model Task {
   @@index([assigneeId])
   @@index([initialAssigneeId])
   @@index([dueDate])
+  @@index([assigneeId, status])
+  @@index([creatorId, status])
+  @@index([status, priority, dueDate])
 }
 
 model TaskChecklistItem {
@@ -426,6 +429,7 @@ model ConversationMembership {
   @@unique([conversationId, userId])
   @@index([conversationId])
   @@index([userId])
+  @@index([userId, conversationId])
 }
 
 model Message {
@@ -473,6 +477,8 @@ model Message {
   @@index([isSeen])
   @@index([replyToId])
   @@index([isPinned])
+  @@index([conversationId, createdAt])
+  @@index([conversationId, senderId, isSeen])
 }
 
 model MessageReaction {
@@ -520,6 +526,7 @@ model Notification {
   @@index([isRead])
   @@index([createdAt])
   @@index([priority])
+  @@index([userId, isRead, createdAt])
 }
 
 model PushSubscription {
