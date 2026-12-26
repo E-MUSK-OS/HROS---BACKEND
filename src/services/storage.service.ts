@@ -72,21 +72,11 @@ export class StorageService {
       const cleanOriginalName = path.parse(file.originalname).name.replace(/[^a-zA-Z0-9_-]/g, '_');
       const uniquePublicId = `${cleanOriginalName}-${Date.now()}`;
 
-      const ext = path.extname(file.originalname).toLowerCase();
-      const rawCodeExts = new Set([
-        '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
-        '.json', '.css', '.scss', '.html', '.htm', '.md', '.txt', '.csv',
-        '.tsv', '.sql', '.py', '.java', '.go', '.rs', '.yml', '.yaml', '.xml', '.log',
-      ]);
-      const isCodeOrText = rawCodeExts.has(ext);
-      const effectiveMime =
-        ext === '.ts' && file.mimetype === 'video/mp2t' ? 'text/typescript' : file.mimetype;
-
       const uploadStream = cloudinary.uploader.upload_stream(
         {
           folder: 'hros-workspace',
           public_id: uniquePublicId,
-          resource_type: isCodeOrText ? 'raw' : 'auto',
+          resource_type: 'auto',
         },
         (error, result?: UploadApiResponse) => {
           if (error || !result) {
@@ -97,7 +87,7 @@ export class StorageService {
             fileKey: result.public_id,
             fileName: file.originalname,
             fileSize: result.bytes || file.size,
-            mimeType: effectiveMime,
+            mimeType: file.mimetype,
             fileUrl: result.secure_url,
           });
         }
