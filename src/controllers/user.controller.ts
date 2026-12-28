@@ -17,6 +17,7 @@ import {
 import { NotificationService } from '../services/notification.service';
 import { SocketService } from '../services/socket.service';
 import { NotificationType } from '@prisma/client';
+import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 
 const TEAM_EDIT_EXCEL_HEADERS = [
   'User Name',
@@ -51,6 +52,7 @@ export class UserController {
     try {
       await ensureUserSalaryColumns();
       await ensureAttendanceSchema();
+      await ensureTaskBoardSchema();
       const user = req.user!;
       const page = parseInt(req.query.page as string) || 1;
       const limit = parseInt(req.query.limit as string) || 20;
@@ -132,22 +134,36 @@ export class UserController {
       ]);
 
       const memberIds = members.map((m) => m.id);
-      const salaryRows =
+      const [salaryRows, tbTaskRows, supervisorMap, permissionsMap] = await Promise.all([
         memberIds.length > 0
-          ? await prisma.$queryRawUnsafe<Array<{ id: string; basicSalary: number; dailyHours: number; deviceEmployeeId: string | null }>>(
+          ? prisma.$queryRawUnsafe<Array<{ id: string; basicSalary: number; dailyHours: number; deviceEmployeeId: string | null }>>(
               `SELECT "id", "basicSalary", "dailyHours", "deviceEmployeeId" FROM "User" WHERE "id" = ANY($1::text[])`,
               memberIds
             )
-          : [];
-      const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
-      const [supervisorMap, permissionsMap] = await Promise.all([
+          : Promise.resolve([]),
+        memberIds.length > 0
+          ? prisma.$queryRawUnsafe<Array<{ assigneeId: string; cnt: number }>>(
+              `SELECT i."assigneeId", COUNT(DISTINCT i."taskId")::int AS "cnt"
+               FROM "TaskBoardItem" i
+               WHERE i."assigneeId" = ANY($1::text[])
+               GROUP BY i."assigneeId"`,
+              memberIds
+            )
+          : Promise.resolve([]),
         getUserSupervisorMap(memberIds),
         getUserPermissionsMap(memberIds),
       ]);
+      const salaryMap = new Map(salaryRows.map((r) => [r.id, r]));
+      const tbTaskCountMap = new Map(tbTaskRows.map((r) => [r.assigneeId, Number(r.cnt || 0)]));
       const enrichedMembers = members.map((m) => {
         const s = salaryMap.get(m.id);
+        const tbCount = tbTaskCountMap.get(m.id) || 0;
         return {
           ...m,
+          _count: {
+            ...m._count,
+            assignedTasks: (m._count?.assignedTasks || 0) + tbCount,
+          },
           isSupervisor: supervisorMap.get(m.id) ?? false,
           permissions: permissionsMap.get(m.id) ?? [],
           basicSalary: s ? Number(s.basicSalary) || 0 : 0,
@@ -567,6 +583,7 @@ export class UserController {
     try {
       await ensureUserSalaryColumns();
       await ensureAttendanceSchema();
+      await ensureTaskBoardSchema();
       const id = req.params.id as string;
       const operator = req.user!;
       const adminId = operator.userId;
@@ -1014,6 +1031,7 @@ export class UserController {
     try {
       await ensureUserSalaryColumns();
       await ensureAttendanceSchema();
+      await ensureTaskBoardSchema();
       const operator = req.user!;
       const userIds: string[] = Array.isArray(req.body?.userIds)
         ? req.body.userIds.map((id: any) => String(id).trim()).filter(Boolean)
@@ -1103,6 +1121,7 @@ export class UserController {
     try {
       await ensureUserSalaryColumns();
       await ensureAttendanceSchema();
+      await ensureTaskBoardSchema();
       const operator = req.user!;
 
       if (!req.file || !req.file.buffer) {

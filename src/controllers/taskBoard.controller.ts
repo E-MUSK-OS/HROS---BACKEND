@@ -934,6 +934,12 @@ export class TaskBoardController {
         return res.status(404).json({ success: false, message: 'Task not found' });
       }
       const task = rows[0];
+      if (new Date(task.dueAt).getTime() <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'This task is past its due date and is now view-only' },
+        });
+      }
       const currentItems = await prisma.$queryRawUnsafe<any[]>(
         `SELECT ${ITEM_COLS} FROM "TaskBoardItem" WHERE "taskId" = $1 ORDER BY "position" ASC, "createdAt" ASC`,
         id
@@ -1810,6 +1816,12 @@ export class TaskBoardController {
         return res.status(404).json({ success: false, error: { message: 'Task not found' } });
       }
       const task = rows[0];
+      if (new Date(task.dueAt).getTime() <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'This task is past its due date and is now view-only' },
+        });
+      }
 
       const itemRows = await prisma.$queryRawUnsafe<any[]>(
         `SELECT "id", "assigneeId", "status"::text AS "status" FROM "TaskBoardItem" WHERE "taskId" = $1`,
@@ -1900,6 +1912,12 @@ export class TaskBoardController {
       if (taskRows.length === 0) {
         return res.status(404).json({ success: false, error: { message: 'Task not found' } });
       }
+      if (new Date(taskRows[0].dueAt).getTime() <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'This task is past its due date and is now view-only' },
+        });
+      }
       if (taskRows[0].status === 'COMPLETED') {
         return res.status(400).json({
           success: false,
@@ -1970,6 +1988,12 @@ export class TaskBoardController {
       if (taskRows.length === 0) {
         return res.status(404).json({ success: false, error: { message: 'Task not found' } });
       }
+      if (new Date(taskRows[0].dueAt).getTime() <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'This task is past its due date and is now view-only' },
+        });
+      }
       if (taskRows[0].status === 'COMPLETED') {
         return res.status(400).json({
           success: false,
@@ -2019,6 +2043,12 @@ export class TaskBoardController {
       }
       if (rows[0].assignerId !== ctx.userId) {
         return res.status(403).json({ success: false, message: 'Only the assigner can delete this task' });
+      }
+      if (new Date(rows[0].dueAt).getTime() <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          message: 'This task is past its due date and is now view-only',
+        });
       }
 
       await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);

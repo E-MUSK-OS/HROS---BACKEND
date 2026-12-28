@@ -18,6 +18,11 @@ export class UploadController {
       const entityId = req.body.entityId || null;
 
       const stored = await StorageService.saveFile(req.file);
+      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      const safeMime =
+        ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)
+          ? 'text/plain'
+          : stored.mimeType;
 
       // Save attachment metadata to database
       const attachment = await prisma.attachment.create({
@@ -25,7 +30,7 @@ export class UploadController {
           fileKey: stored.fileKey,
           fileName: stored.fileName,
           fileSize: stored.fileSize,
-          mimeType: stored.mimeType,
+          mimeType: safeMime,
           fileUrl: stored.fileUrl,
           uploaderId: req.user!.userId,
           entityType,

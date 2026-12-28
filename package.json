@@ -4,7 +4,7 @@
   "description": "HROS Backend API & Real-time Services",
   "main": "dist/index.js",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch --ignore dist --ignore uploads src/index.ts",
     "build": "prisma generate && tsc",
     "postinstall": "prisma generate && tsc",
     "start": "node dist/index.js",

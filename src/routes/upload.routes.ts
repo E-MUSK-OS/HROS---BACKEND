@@ -22,9 +22,6 @@ const BLOCKED_EXTENSIONS = new Set([
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 25 * 1024 * 1024, // 25 MB
-  },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (ext && BLOCKED_EXTENSIONS.has(ext)) {

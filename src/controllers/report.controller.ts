@@ -768,6 +768,7 @@ export class ReportController {
         prisma.task.findMany({
           where: {
             assigneeId: userId,
+            ...(isSupervisorViewingOther ? { creatorId: user.userId } : {}),
           },
           select: {
             id: true,
@@ -834,8 +835,9 @@ export class ReportController {
          FROM "TaskBoardItem" i
          JOIN "TaskBoardTask" t ON t."id" = i."taskId"
          WHERE i."assigneeId" = $1
+         ${isSupervisorViewingOther ? 'AND t."assignerId" = $2' : ''}
          ORDER BY i."updatedAt" DESC`,
-        userId
+        ...(isSupervisorViewingOther ? [userId, user.userId] : [userId])
       );
 
       const tbTimers = await prisma.$queryRawUnsafe<any[]>(

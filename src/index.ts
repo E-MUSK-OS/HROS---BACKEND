@@ -82,6 +82,11 @@ app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'healthy', uptime: process.uptime(), timestamp: new Date().toISOString() });
 });
 
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({ status: 'healthy', timestamp: new Date().toISOString() });
+});
+
 // Mount REST API with global rate limiter
 app.use('/api/v1', apiLimiter, apiRouter);
 
@@ -110,6 +115,25 @@ if (!process.env.VERCEL) {
 // Start server if not in test mode and not in Vercel serverless environment
 if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   const PORT = config.port;
+
+  process.on('unhandledRejection', (reason) => {
+    console.error('[HROS] Unhandled Promise Rejection (kept server alive):', reason);
+  });
+
+  process.on('uncaughtException', (err: any) => {
+    console.error('[HROS] Uncaught Exception:', err);
+    if (err?.code === 'EADDRINUSE') {
+      process.exit(1);
+    }
+  });
+
+  server.on('error', (err: any) => {
+    if (err?.code === 'EADDRINUSE') {
+      console.error(`[HROS] Port ${PORT} is already in use. Stop the existing process and retry.`);
+      process.exit(1);
+    }
+    console.error('[HROS] HTTP Server Error:', err);
+  });
 
   server.listen(PORT, async () => {
     console.log(`\n======================================================`);

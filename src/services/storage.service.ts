@@ -70,13 +70,19 @@ export class StorageService {
   private static async uploadToCloudinary(file: Express.Multer.File): Promise<StoredFile> {
     return new Promise<StoredFile>((resolve, reject) => {
       const cleanOriginalName = path.parse(file.originalname).name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const ext = path.extname(file.originalname).toLowerCase().replace('.', '');
       const uniquePublicId = `${cleanOriginalName}-${Date.now()}`;
+      const isMedia = [
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif',
+        'mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv', '3gp', 'ogv',
+        'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus',
+      ].includes(ext);
 
       const uploadStream = cloudinary.uploader.upload_stream(
         {
           folder: 'hros-workspace',
           public_id: uniquePublicId,
-          resource_type: 'auto',
+          resource_type: isMedia ? 'auto' : 'raw',
         },
         (error, result?: UploadApiResponse) => {
           if (error || !result) {
