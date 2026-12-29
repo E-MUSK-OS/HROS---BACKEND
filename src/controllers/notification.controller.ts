@@ -88,7 +88,6 @@ export class NotificationController {
 
       const [
         groupedNotifs,
-        unreadAnnouncements,
         unreadChatsRaw,
         pendingApprovals,
         activeTodayReminders,
@@ -103,7 +102,6 @@ export class NotificationController {
           where: unreadWhere,
           _count: { _all: true },
         }),
-        prisma.announcement.count({ where: { AND: announcementAnd } }),
         prisma.$queryRaw<Array<{ total: number }>>`
           SELECT COUNT(*)::int AS total
           FROM "Message" m
@@ -237,6 +235,7 @@ export class NotificationController {
       ]);
       const unreadReports = Math.max(0, rawUnreadReports - unreadTaskBoardReports);
       const unreadLeaves = sumTypes(['LEAVE_REQUEST', 'LEAVE_APPROVED', 'LEAVE_REJECTED']);
+      const unreadAnnouncements = sumTypes(['ANNOUNCEMENT']);
       const unreadCalendar = activeTodayReminders + sumTypes(['BIRTHDAY']);
       const unreadTeam = sumTypes(['USER_REGISTRATION', 'USER_APPROVED']);
       const unreadChats = Number(unreadChatsRaw?.[0]?.total || 0);

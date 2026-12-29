@@ -164,31 +164,65 @@ export class SchedulerService {
           status: AnnouncementStatus.DRAFT,
           scheduledFor: { lte: now },
         },
+        include: {
+          author: {
+            select: { id: true, isSuperAdmin: true, role: true, adminId: true },
+          },
+        },
       });
 
       for (const ann of readyAnnouncements) {
-        const updated = await prisma.announcement.update({
-          where: { id: ann.id },
+        // Atomically claim the DRAFT announcement so concurrent ticks cannot publish/notify twice
+        const claim = await prisma.announcement.updateMany({
+          where: { id: ann.id, status: AnnouncementStatus.DRAFT },
           data: {
             status: AnnouncementStatus.PUBLISHED,
             publishedAt: now,
           },
         });
+        if (claim.count === 0) continue;
 
-        // Broadcast to all active users
-        SocketService.broadcastToAll('new_announcement', updated);
-
-        // Deliver persistent in-app and push notifications to all users (excluding the author and Master Admin)
-        const allUsers = await prisma.user.findMany({
-          where: {
-            status: 'ACTIVE',
-            isApproved: true,
-            isSuperAdmin: false,
-            id: { not: ann.authorId },
+        const updated = await prisma.announcement.findUnique({
+          where: { id: ann.id },
+          include: {
+            author: { select: { id: true, fullName: true, avatarUrl: true } },
           },
+        });
+        if (!updated) continue;
+
+        const workspaceAdminId = ann.author?.isSuperAdmin
+          ? null
+          : ann.author?.role === 'ADMIN'
+          ? ann.authorId
+          : ann.author?.adminId || null;
+
+        if (ann.author?.isSuperAdmin) {
+          SocketService.broadcastToAll('new_announcement', updated);
+        } else if (workspaceAdminId) {
+          SocketService.notifyCompany(workspaceAdminId, 'new_announcement', updated);
+        }
+
+        const userWhere: any = {
+          status: 'ACTIVE',
+          isApproved: true,
+          isSuperAdmin: false,
+          id: { not: ann.authorId },
+        };
+        if (!ann.author?.isSuperAdmin) {
+          if (workspaceAdminId) {
+            userWhere.OR = [{ id: workspaceAdminId }, { adminId: workspaceAdminId }];
+          } else {
+            userWhere.id = '__none__';
+          }
+        }
+
+        const allUsers = await prisma.user.findMany({
+          where: userWhere,
           select: { id: true },
         });
-        const recipientIds = allUsers.map((u) => u.id);
+        const recipientIds = Array.from(new Set(allUsers.map((u) => u.id)));
+        if (recipientIds.length === 0) continue;
+
         NotificationService.notifyMany(recipientIds, {
           title: `📢 Announcement: ${updated.title}`,
           message: updated.content.slice(0, 150) + (updated.content.length > 150 ? '...' : ''),

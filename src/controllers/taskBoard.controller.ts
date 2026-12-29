@@ -878,39 +878,44 @@ export class TaskBoardController {
         userId
       );
 
+      const now = new Date();
       if (existing.length === 0) {
         if (hasStarted) {
           await prisma.$executeRawUnsafe(
             `INSERT INTO "TaskBoardUserTimer"
-              ("id", "taskId", "userId", "startedAt", "endedAt", "accumulatedSeconds")
-             VALUES ($1, $2, $3, NOW(), ${allCompleted ? 'NOW()' : 'NULL'}, 0)`,
+              ("id", "taskId", "userId", "startedAt", "endedAt", "accumulatedSeconds", "updatedAt")
+             VALUES ($1, $2, $3, $4, $5, 0, $4)`,
             crypto.randomUUID(),
             taskId,
-            userId
+            userId,
+            now,
+            allCompleted ? now : null
           );
         }
       } else {
         const timer = existing[0];
         if (timer.startedAt && !timer.endedAt) {
           if (allCompleted) {
-            const elapsed = Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000));
+            const elapsed = Math.max(0, Math.floor((now.getTime() - new Date(timer.startedAt).getTime()) / 1000));
             await prisma.$executeRawUnsafe(
               `UPDATE "TaskBoardUserTimer"
                SET "accumulatedSeconds" = COALESCE("accumulatedSeconds", 0) + $1,
-                   "endedAt" = NOW(),
-                   "updatedAt" = NOW()
-               WHERE "id" = $2`,
+                   "endedAt" = $2,
+                   "updatedAt" = $2
+               WHERE "id" = $3`,
               elapsed,
+              now,
               timer.id
             );
           }
         } else if (!allCompleted && userItems.some((it) => it.status === 'IN_PROGRESS')) {
           await prisma.$executeRawUnsafe(
             `UPDATE "TaskBoardUserTimer"
-             SET "startedAt" = NOW(),
+             SET "startedAt" = $1,
                  "endedAt" = NULL,
-                 "updatedAt" = NOW()
-             WHERE "id" = $1`,
+                 "updatedAt" = $1
+             WHERE "id" = $2`,
+            now,
             timer.id
           );
         }
@@ -1090,8 +1095,8 @@ export class TaskBoardController {
           if (!isTargetAssignee) {
             return res.status(403).json({ success: false, error: { message: 'Only this item’s current assignee can forward it' } });
           }
-          if (target.status === 'COMPLETED') {
-            return res.status(400).json({ success: false, error: { message: 'Completed items cannot be forwarded' } });
+          if (target.status !== 'TO_DO') {
+            return res.status(400).json({ success: false, error: { message: 'Started or completed items cannot be forwarded' } });
           }
           const toUserId = typeof body.itemAction.assigneeId === 'string' ? body.itemAction.assigneeId.trim() : '';
           const reason = typeof (body.itemAction.reason ?? body.itemAction.note) === 'string'
@@ -1136,17 +1141,19 @@ export class TaskBoardController {
             ctx.userId
           );
           if (forwarderTimers.length > 0 && forwarderTimers[0].startedAt && !forwarderTimers[0].endedAt) {
+            const now = new Date();
             const elapsed = Math.max(
               0,
-              Math.floor((Date.now() - new Date(forwarderTimers[0].startedAt).getTime()) / 1000)
+              Math.floor((now.getTime() - new Date(forwarderTimers[0].startedAt).getTime()) / 1000)
             );
             await prisma.$executeRawUnsafe(
               `UPDATE "TaskBoardUserTimer"
                SET "accumulatedSeconds" = COALESCE("accumulatedSeconds", 0) + $1,
-                   "endedAt" = NOW(),
-                   "updatedAt" = NOW()
-               WHERE "id" = $2`,
+                   "endedAt" = $2,
+                   "updatedAt" = $2
+               WHERE "id" = $3`,
               elapsed,
+              now,
               forwarderTimers[0].id
             );
           }
@@ -1563,14 +1570,19 @@ export class TaskBoardController {
           const remainingItems = currentItems.filter((it: any) => it.id !== target.id);
           if (remainingItems.length === 0) {
             await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
-            await prisma.notification.updateMany({
-              where: { isRead: false, link: `/task-board/${id}` },
-              data: { isRead: true },
+            await prisma.notification.deleteMany({
+              where: { link: `/task-board/${id}` },
             });
             scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
-      SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
+            SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });
             return res.json({ success: true, message: 'Task deleted', data: { deleted: true } });
           }
+          await prisma.notification.deleteMany({
+            where: {
+              link: `/task-board/${id}`,
+              message: { contains: `"${target.text}"` },
+            },
+          });
           itemMutated = true;
           directRecipientId = target.assigneeId || nextAssigneeId;
           changedSummary.deletedItem = target.text;
@@ -1848,6 +1860,16 @@ export class TaskBoardController {
           error: { message: 'Completed tasks are locked and reports cannot be submitted' },
         });
       }
+      if (
+        ctx.userId !== task.assignerId &&
+        mySubmitItems.length > 0 &&
+        mySubmitItems.some((it: any) => it.status === 'TO_DO')
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: { message: 'Please click "Start My Items" before submitting a report' },
+        });
+      }
 
       const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
       if (!summary) {
@@ -2052,9 +2074,8 @@ export class TaskBoardController {
       }
 
       await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
-      await prisma.notification.updateMany({
-        where: { isRead: false, link: `/task-board/${id}` },
-        data: { isRead: true },
+      await prisma.notification.deleteMany({
+        where: { link: `/task-board/${id}` },
       });
       scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id, deleted: true });

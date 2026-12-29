@@ -98,21 +98,45 @@ export class AnnouncementController {
         },
       });
 
-      // If published immediately, broadcast real-time and send push notifications
+      // If published immediately, broadcast real-time and send notifications scoped to this workspace
       if (!isScheduled) {
-        SocketService.broadcastToAll('new_announcement', announcement);
+        const authorRec = await prisma.user.findUnique({
+          where: { id: req.user!.userId },
+          select: { isSuperAdmin: true, role: true, adminId: true },
+        });
+        const workspaceAdminId = authorRec?.isSuperAdmin
+          ? null
+          : authorRec?.role === Role.ADMIN
+          ? req.user!.userId
+          : authorRec?.adminId || null;
 
-        // Fetch active workspace members (excluding author and excluding Master Admin)
+        if (authorRec?.isSuperAdmin) {
+          SocketService.broadcastToAll('new_announcement', announcement);
+        } else if (workspaceAdminId) {
+          SocketService.notifyCompany(workspaceAdminId, 'new_announcement', announcement);
+        }
+
+        // Fetch active members in this workspace (excluding author and Master Admin)
+        const userWhere: any = {
+          status: 'ACTIVE',
+          isApproved: true,
+          isSuperAdmin: false,
+          id: { not: req.user!.userId },
+        };
+        if (!authorRec?.isSuperAdmin) {
+          if (workspaceAdminId) {
+            userWhere.OR = [{ id: workspaceAdminId }, { adminId: workspaceAdminId }];
+          } else {
+            userWhere.id = '__none__';
+          }
+        }
+
         prisma.user.findMany({
-          where: {
-            status: 'ACTIVE',
-            isApproved: true,
-            isSuperAdmin: false,
-            id: { not: req.user!.userId },
-          },
+          where: userWhere,
           select: { id: true },
         }).then((allUsers) => {
-          const recipientIds = allUsers.map((u) => u.id);
+          const recipientIds = Array.from(new Set(allUsers.map((u) => u.id)));
+          if (recipientIds.length === 0) return;
 
           NotificationService.notifyMany(recipientIds, {
             title: `📢 Announcement: ${announcement.title}`,
@@ -223,12 +247,41 @@ export class AnnouncementController {
         return;
       }
 
+      if (
+        !user.isSuperAdmin &&
+        announcement.authorId !== user.userId &&
+        announcement.author?.adminId !== user.userId
+      ) {
+        res.status(403).json({
+          success: false,
+          error: 'You do not have permission to delete this announcement',
+        });
+        return;
+      }
+
       await prisma.announcement.delete({
         where: { id },
       });
 
-      // Broadcast real-time deletion event to all connected clients
-      SocketService.broadcastToAll('announcement_deleted', { id });
+      // Remove all notifications associated with this deleted announcement
+      await prisma.notification.deleteMany({
+        where: {
+          type: NotificationType.ANNOUNCEMENT,
+          metadata: { path: ['announcementId'], equals: id },
+        },
+      });
+
+      // Broadcast real-time deletion event scoped to this workspace (or all if Master Admin)
+      const workspaceAdminId = announcement.author?.isSuperAdmin
+        ? null
+        : announcement.author?.role === Role.ADMIN
+        ? announcement.authorId
+        : announcement.author?.adminId || null;
+      if (announcement.author?.isSuperAdmin) {
+        SocketService.broadcastToAll('announcement_deleted', { id });
+      } else if (workspaceAdminId) {
+        SocketService.notifyCompany(workspaceAdminId, 'announcement_deleted', { id });
+      }
 
       await AuditService.log({
         actorId: user.userId,
