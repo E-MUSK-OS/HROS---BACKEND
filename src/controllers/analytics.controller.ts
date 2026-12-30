@@ -77,14 +77,20 @@ export class AnalyticsController {
     let total = 0;
     let overdue = 0;
     let dueToday = 0;
+    let pendingApprovals = 0;
     const activeCards: any[] = [];
 
     for (const groupItems of groups.values()) {
       const first = groupItems[0];
-      const isSelf = first.assignerId === first.cardAssigneeId;
+      for (const it of groupItems) {
+        const raw = it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+        if ((raw === 'REVIEW' || raw === 'COMPLETED') && !it.approvedAt) {
+          pendingApprovals++;
+        }
+      }
       const itemStatuses = groupItems.map((it) => {
         const raw = it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
-        if (raw === 'COMPLETED' && !isSelf && !it.approvedAt) return 'REVIEW';
+        if (raw === 'COMPLETED' && !it.approvedAt) return 'REVIEW';
         return raw;
       });
       let cardStatus: 'TODO' | 'IN_PROGRESS' | 'IN_REVIEW' | 'COMPLETED' = 'TODO';
@@ -134,7 +140,7 @@ export class AnalyticsController {
       }
     }
 
-    return { total, statusCounts, priorityCounts, overdue, dueToday, perUserCount, activeCards };
+    return { total, statusCounts, priorityCounts, overdue, dueToday, pendingApprovals, perUserCount, activeCards };
   }
 
   // Admin Dashboard summary metrics (scoped to the Company Admin's workspace)
@@ -335,7 +341,7 @@ export class AnalyticsController {
             inReviewTasks,
             overdueTasks,
             tasksDueToday,
-            pendingReports,
+            pendingReports: pendingReports + (tbStats.pendingApprovals || 0),
             overallCompletionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0,
           },
           statusDistribution: {

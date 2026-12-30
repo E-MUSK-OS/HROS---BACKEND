@@ -235,18 +235,31 @@ export function calculateMonthlySalaryWithHolidays(input: {
 export async function getHolidaysForMonth(
   month: number,
   year: number,
-  db: any = prisma
+  db: any = prisma,
+  workspaceId?: string | null
 ): Promise<HolidayEntry[]> {
   await ensureHolidaysSchema();
-  const rows = await db.$queryRawUnsafe(
-    `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason", "is_paid" AS "isPaid"
-     FROM "holidays"
-     WHERE EXTRACT(MONTH FROM "holiday_date") = $1
-       AND EXTRACT(YEAR FROM "holiday_date") = $2
-     ORDER BY "holiday_date" ASC`,
-    month,
-    year
-  ) as Array<{ id: string; holidayDate: string; reason: string; isPaid: boolean }>;
+  const rows = (workspaceId
+    ? await db.$queryRawUnsafe(
+        `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason", "is_paid" AS "isPaid"
+         FROM "holidays"
+         WHERE "workspace_id" = $1
+           AND EXTRACT(MONTH FROM "holiday_date") = $2
+           AND EXTRACT(YEAR FROM "holiday_date") = $3
+         ORDER BY "holiday_date" ASC`,
+        workspaceId,
+        month,
+        year
+      )
+    : await db.$queryRawUnsafe(
+        `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason", "is_paid" AS "isPaid"
+         FROM "holidays"
+         WHERE EXTRACT(MONTH FROM "holiday_date") = $1
+           AND EXTRACT(YEAR FROM "holiday_date") = $2
+         ORDER BY "holiday_date" ASC`,
+        month,
+        year
+      )) as Array<{ id: string; holidayDate: string; reason: string; isPaid: boolean }>;
 
   return rows.map((r) => ({
     id: r.id,
@@ -263,33 +276,57 @@ export async function getHolidaysForMonth(
 export async function recalculateSalariesForMonth(
   month: number,
   year: number,
-  db: any = prisma
+  db: any = prisma,
+  workspaceId?: string | null
 ): Promise<{ recalculatedCount: number }> {
   await ensureHolidaysSchema();
 
-  const holidays = await getHolidaysForMonth(month, year, db);
+  const holidays = await getHolidaysForMonth(month, year, db, workspaceId);
 
-  // Find all users who have attendance records for this month & year
-  const impactedUsers = (await db.$queryRawUnsafe(
-    `SELECT DISTINCT ar."userId",
-            COALESCE(u."basicSalary", 0) AS "userBasicSalary",
-            COALESCE(u."dailyHours", 8) AS "userDailyHours",
-            sr."id" AS "salaryId",
-            sr."basicSalary" AS "salBasicSalary",
-            sr."dailyHours" AS "salDailyHours",
-            sr."otherDeduction" AS "otherDeduction",
-            sr."bonus" AS "bonus",
-            sr."status" AS "status"
-     FROM "AttendanceRecord" ar
-     JOIN "User" u ON u."id" = ar."userId"
-     JOIN "SalaryRecord" sr ON sr."userId" = ar."userId" AND sr."month" = ar."month" AND sr."year" = ar."year"
-     WHERE ar."month" = $1
-       AND ar."year" = $2
-       AND sr."sheetUploaded" = true
-       AND sr."status" <> 'PAID'`,
-    month,
-    year
-  )) as Array<{
+  // Find all users who have attendance records for this month & year (scoped to workspace if provided)
+  const impactedUsers = (workspaceId
+    ? await db.$queryRawUnsafe(
+        `SELECT DISTINCT ar."userId",
+                COALESCE(u."basicSalary", 0) AS "userBasicSalary",
+                COALESCE(u."dailyHours", 8) AS "userDailyHours",
+                sr."id" AS "salaryId",
+                sr."basicSalary" AS "salBasicSalary",
+                sr."dailyHours" AS "salDailyHours",
+                sr."otherDeduction" AS "otherDeduction",
+                sr."bonus" AS "bonus",
+                sr."status" AS "status"
+         FROM "AttendanceRecord" ar
+         JOIN "User" u ON u."id" = ar."userId"
+         JOIN "SalaryRecord" sr ON sr."userId" = ar."userId" AND sr."month" = ar."month" AND sr."year" = ar."year"
+         WHERE ar."month" = $1
+           AND ar."year" = $2
+           AND (u."id" = $3 OR u."adminId" = $3)
+           AND sr."sheetUploaded" = true
+           AND sr."status" <> 'PAID'`,
+        month,
+        year,
+        workspaceId
+      )
+    : await db.$queryRawUnsafe(
+        `SELECT DISTINCT ar."userId",
+                COALESCE(u."basicSalary", 0) AS "userBasicSalary",
+                COALESCE(u."dailyHours", 8) AS "userDailyHours",
+                sr."id" AS "salaryId",
+                sr."basicSalary" AS "salBasicSalary",
+                sr."dailyHours" AS "salDailyHours",
+                sr."otherDeduction" AS "otherDeduction",
+                sr."bonus" AS "bonus",
+                sr."status" AS "status"
+         FROM "AttendanceRecord" ar
+         JOIN "User" u ON u."id" = ar."userId"
+         JOIN "SalaryRecord" sr ON sr."userId" = ar."userId" AND sr."month" = ar."month" AND sr."year" = ar."year"
+         WHERE ar."month" = $1
+           AND ar."year" = $2
+           AND sr."sheetUploaded" = true
+           AND sr."status" <> 'PAID'`,
+        month,
+        year
+      )) as Array<{
     userId: string;
     userBasicSalary: number;
     userDailyHours: number;

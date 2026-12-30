@@ -128,6 +128,9 @@ export class TaskController {
           OR: [
             { title: { contains: search, mode: 'insensitive' } },
             { description: { contains: search, mode: 'insensitive' } },
+            { assignee: { fullName: { contains: search, mode: 'insensitive' } } },
+            { creator: { fullName: { contains: search, mode: 'insensitive' } } },
+            { checklists: { some: { title: { contains: search, mode: 'insensitive' } } } },
           ],
         });
       }
@@ -963,10 +966,10 @@ export class TaskController {
         return;
       }
 
-      if (task.status === 'COMPLETED' || task.status === 'CANCELLED' || task.status === 'IN_REVIEW') {
+      if (task.startedAt || task.status !== 'TODO') {
         res.status(400).json({
           success: false,
-          error: { message: 'Tasks in review, completed, or cancelled cannot be forwarded to others.' },
+          error: { message: 'Started or non-To-Do tasks cannot be forwarded to others.' },
         });
         return;
       }

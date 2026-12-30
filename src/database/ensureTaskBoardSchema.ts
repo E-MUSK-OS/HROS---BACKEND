@@ -213,6 +213,8 @@ export async function ensureTaskBoardSchema(): Promise<void> {
                AND i."approvedAt" IS NULL
                AND COALESCE(i."assigneeId", t."assigneeId", '') <> t."assignerId"
            );`,
+        `ALTER TABLE "TaskBoardTask" ALTER COLUMN "titleId" DROP NOT NULL;`,
+        `ALTER TABLE "TaskBoardTask" ALTER COLUMN "title" DROP NOT NULL;`,
       ];
 
       for (const sql of statements) {

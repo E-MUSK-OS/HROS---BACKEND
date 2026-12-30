@@ -516,6 +516,8 @@ export class ReportController {
               creatorId: true,
               status: true,
               dueDate: true,
+              completedAt: true,
+              updatedAt: true,
             },
           },
           submittedReports: {
@@ -539,7 +541,7 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbItemRows = userIdsList.length
         ? await prisma.$queryRawUnsafe<any[]>(
-            `SELECT i."id", i."taskId", i."assigneeId", i."status"::text AS "status", i."isCompleted", t."dueAt", t."assignerId"
+            `SELECT i."id", i."taskId", i."assigneeId", i."status"::text AS "status", i."isCompleted", i."approvedAt", i."completedAt", i."updatedAt", t."dueAt", t."assignerId"
              FROM "TaskBoardItem" i
              JOIN "TaskBoardTask" t ON t."id" = i."taskId"
              WHERE i."assigneeId" = ANY($1::text[])`,
@@ -578,6 +580,11 @@ export class ReportController {
       const tbReportCountMap = new Map(tbReportCounts.map((r: any) => [r.submitterId, Number(r.cnt || 0)]));
 
       const now = new Date();
+      const todayDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const toDayMs = (d: Date | string) => {
+        const dt = new Date(d);
+        return new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+      };
       const users = rawUsers.map((u) => {
         const rawUserTasks = u.assignedTasks || [];
         const tasks =
@@ -608,16 +615,24 @@ export class ReportController {
           }
 
           if (t.status !== TaskStatus.COMPLETED && t.status !== TaskStatus.CANCELLED && t.dueDate) {
-            if (new Date(t.dueDate) < now) {
+            if (toDayMs(t.dueDate) < todayDay) {
               overdue++;
             } else {
               due++;
+            }
+          } else if (t.status === TaskStatus.COMPLETED && t.dueDate) {
+            const doneAt = t.completedAt || t.updatedAt;
+            if (doneAt && toDayMs(doneAt) > toDayMs(t.dueDate)) {
+              overdue++;
             }
           }
         }
 
         for (const entry of tbTaskEntries) {
-          const itemStatuses = entry.items.map((it: any) => it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+          const itemStatuses = entry.items.map((it: any) => {
+            const raw = it.status || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+            return raw === 'COMPLETED' && !it.approvedAt ? 'REVIEW' : raw;
+          });
           let st = 'TO_DO';
           if (itemStatuses.every((s: string) => s === 'COMPLETED')) st = 'COMPLETED';
           else if (itemStatuses.every((s: string) => s === 'REVIEW' || s === 'COMPLETED')) st = 'REVIEW';
@@ -635,10 +650,18 @@ export class ReportController {
           }
 
           if (st !== 'COMPLETED' && entry.dueAt) {
-            if (new Date(entry.dueAt) < now) {
+            if (toDayMs(entry.dueAt) < todayDay) {
               overdue++;
             } else {
               due++;
+            }
+          } else if (st === 'COMPLETED' && entry.dueAt) {
+            const latestDone = entry.items
+              .map((it: any) => it.completedAt || it.updatedAt)
+              .filter(Boolean)
+              .sort((a: any, b: any) => new Date(b).getTime() - new Date(a).getTime())[0];
+            if (latestDone && toDayMs(latestDone) > toDayMs(entry.dueAt)) {
+              overdue++;
             }
           }
         }
@@ -829,7 +852,7 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbDetailRows = await prisma.$queryRawUnsafe<any[]>(
         `SELECT i."id" AS "itemId", i."text" AS "itemText", i."remark", i."description", i."status"::text AS "itemStatus",
-                i."reassignNote", i."isCompleted", i."completedAt", i."updatedAt" AS "itemUpdatedAt", i."allottedMinutes",
+                i."reassignNote", i."isCompleted", i."approvedAt", i."completedAt", i."updatedAt" AS "itemUpdatedAt", i."allottedMinutes",
                 t."id" AS "taskBoardId", t."title" AS "taskTitle", t."priority"::text AS "priority",
                 t."dueAt", t."createdAt", t."assignerId", t."reassignCount"
          FROM "TaskBoardItem" i
@@ -869,10 +892,22 @@ export class ReportController {
         tbDetailGrouped.set(r.taskBoardId, arr);
       }
 
+      const tbDisplayTitleMap = new Map<string, string>();
       const mappedTbTasks = Array.from(tbDetailGrouped.values()).map((groupItems) => {
         const first = groupItems[0];
+        const validItemTexts = groupItems.map((it) => String(it.itemText || '').trim()).filter(Boolean);
+        const displayTitle =
+          (first.taskTitle || '').trim() ||
+          (validItemTexts.length > 1
+            ? `${validItemTexts[0]} +${validItemTexts.length - 1} more`
+            : validItemTexts[0]) ||
+          'Untitled Task';
+        tbDisplayTitleMap.set(first.taskBoardId, displayTitle);
         const c = tbCreatorMap.get(first.assignerId) || null;
-        const itemStatuses = groupItems.map((it) => it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO'));
+        const itemStatuses = groupItems.map((it) => {
+          const raw = it.itemStatus || (it.isCompleted ? 'COMPLETED' : 'TO_DO');
+          return raw === 'COMPLETED' && !it.approvedAt ? 'REVIEW' : raw;
+        });
         let groupStatus: TaskStatus = TaskStatus.TODO;
         if (itemStatuses.every((s) => s === 'COMPLETED')) groupStatus = TaskStatus.COMPLETED;
         else if (itemStatuses.every((s) => s === 'REVIEW' || s === 'COMPLETED')) groupStatus = TaskStatus.IN_REVIEW;
@@ -921,7 +956,7 @@ export class ReportController {
           taskBoardId: first.taskBoardId,
           isTaskBoard: true,
           timelinessOverride,
-          title: first.taskTitle,
+          title: displayTitle,
           description: groupItems.map((it) => it.itemText).filter(Boolean).join(', ') || null,
           status: groupStatus,
           priority: first.priority,
@@ -995,10 +1030,11 @@ export class ReportController {
       const mappedTbReports = tbReportRows.map((r: any) => {
         const c = tbCreatorMap.get(r.assignerId) || null;
         const rawAtts = Array.isArray(r.attachments) ? r.attachments : [];
+        const resolvedTitle = (r.taskTitle || '').trim() || tbDisplayTitleMap.get(r.taskBoardId) || 'Task Board Item';
         return {
           id: r.id,
           isTaskBoardReport: true,
-          title: `Task Board Report: ${r.taskTitle}`,
+          title: `Task Board Report: ${resolvedTitle}`,
           content: r.summary,
           status: ReportStatus.SUBMITTED,
           createdAt: r.createdAt,
@@ -1008,7 +1044,7 @@ export class ReportController {
           taskId: r.taskBoardId,
           task: {
             id: r.taskBoardId,
-            title: r.taskTitle,
+            title: resolvedTitle,
             creatorId: r.assignerId,
             creator: c,
             project: null,
@@ -1178,11 +1214,15 @@ export class ReportController {
 
         bucket.assigned++;
 
-        const isActiveOverdue =
-          t.status !== TaskStatus.COMPLETED &&
-          t.status !== TaskStatus.CANCELLED &&
-          t.dueDate &&
-          new Date(t.dueDate) < now;
+        const todayDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        const isActiveOverdue = (() => {
+          if (t.status === TaskStatus.COMPLETED || t.status === TaskStatus.CANCELLED || !t.dueDate) {
+            return false;
+          }
+          const due = new Date(t.dueDate);
+          const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+          return dueDay < todayDay;
+        })();
 
         const isCompletedOverdue = (() => {
           if (t.status !== TaskStatus.COMPLETED || !t.dueDate) return false;

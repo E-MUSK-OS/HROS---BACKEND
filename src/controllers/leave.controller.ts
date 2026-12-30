@@ -54,18 +54,28 @@ export class LeaveController {
       const parsedStart = new Date(startDate);
       const parsedEnd = endDate ? new Date(endDate) : new Date(startDate);
 
-      // Block leave applications on official holidays
+      // Block leave applications on official holidays (scoped to this workspace)
       await ensureHolidaysSchema();
+      const userRecForWs = await prisma.user.findUnique({
+        where: { id: user.userId },
+        select: { role: true, adminId: true },
+      });
+      const leaveWorkspaceId =
+        userRecForWs?.role === Role.ADMIN ? user.userId : userRecForWs?.adminId || null;
       const startIso = toUtcIsoDate(parsedStart);
       const endIso = toUtcIsoDate(parsedEnd);
-      const conflictingHolidays = (await prisma.$queryRawUnsafe(
-        `SELECT TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason"
-         FROM "holidays"
-         WHERE "holiday_date" >= $1::date AND "holiday_date" <= $2::date
-         ORDER BY "holiday_date" ASC`,
-        startIso <= endIso ? startIso : endIso,
-        startIso <= endIso ? endIso : startIso
-      )) as Array<{ holidayDate: string; reason: string }>;
+      const conflictingHolidays = leaveWorkspaceId
+        ? ((await prisma.$queryRawUnsafe(
+            `SELECT TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holidayDate", "reason"
+             FROM "holidays"
+             WHERE "workspace_id" = $1
+               AND "holiday_date" >= $2::date AND "holiday_date" <= $3::date
+             ORDER BY "holiday_date" ASC`,
+            leaveWorkspaceId,
+            startIso <= endIso ? startIso : endIso,
+            startIso <= endIso ? endIso : startIso
+          )) as Array<{ holidayDate: string; reason: string }>)
+        : [];
 
       if (conflictingHolidays.length > 0) {
         const first = conflictingHolidays[0];

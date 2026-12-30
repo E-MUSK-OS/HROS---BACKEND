@@ -28,20 +28,45 @@ function isValidIsoDate(val: string): boolean {
   );
 }
 
-export async function isMonthPaidAndClosed(month: number, year: number): Promise<boolean> {
+async function resolveWorkspaceId(userId: string): Promise<string | null> {
+  const userRec = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, adminId: true },
+  });
+  if (!userRec) return null;
+  return userRec.role === 'ADMIN' ? userRec.id : userRec.adminId || null;
+}
+
+export async function isMonthPaidAndClosed(
+  month: number,
+  year: number,
+  workspaceId?: string | null
+): Promise<boolean> {
   const now = new Date();
   const isMonthOver =
     year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1);
   if (!isMonthOver) return false;
 
-  const rows = (await prisma.$queryRawUnsafe(
-    `SELECT COUNT(*)::int AS "total",
-            COUNT(*) FILTER (WHERE "status" = 'PAID')::int AS "paid"
-     FROM "SalaryRecord"
-     WHERE "month" = $1 AND "year" = $2`,
-    month,
-    year
-  )) as Array<{ total: number; paid: number }>;
+  const rows = (workspaceId
+    ? await prisma.$queryRawUnsafe(
+        `SELECT COUNT(*)::int AS "total",
+                COUNT(*) FILTER (WHERE sr."status" = 'PAID')::int AS "paid"
+         FROM "SalaryRecord" sr
+         JOIN "User" u ON u."id" = sr."userId"
+         WHERE sr."month" = $1 AND sr."year" = $2
+           AND (u."id" = $3 OR u."adminId" = $3)`,
+        month,
+        year,
+        workspaceId
+      )
+    : await prisma.$queryRawUnsafe(
+        `SELECT COUNT(*)::int AS "total",
+                COUNT(*) FILTER (WHERE "status" = 'PAID')::int AS "paid"
+         FROM "SalaryRecord"
+         WHERE "month" = $1 AND "year" = $2`,
+        month,
+        year
+      )) as Array<{ total: number; paid: number }>;
 
   const total = Number(rows[0]?.total || 0);
   const paid = Number(rows[0]?.paid || 0);
@@ -51,11 +76,16 @@ export async function isMonthPaidAndClosed(month: number, year: number): Promise
 export class HolidayController {
   /**
    * GET /api/v1/holidays?month=12&year=2026
-   * Accessible to all authenticated roles (Admin, Supervisor, User).
+   * Accessible to all authenticated roles (Admin, Supervisor, User) within their workspace.
    */
   static async listHolidays(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       await ensureHolidaysSchema();
+      const workspaceId = await resolveWorkspaceId(req.user!.userId);
+      if (!workspaceId) {
+        res.json({ success: true, data: { holidays: [], isMonthLocked: false } });
+        return;
+      }
 
       const monthParam = req.query.month ? Number(req.query.month) : null;
       const yearParam = req.query.year ? Number(req.query.year) : null;
@@ -78,9 +108,11 @@ export class HolidayController {
                   "created_by",
                   "created_at"
            FROM "holidays"
-           WHERE EXTRACT(MONTH FROM "holiday_date") = $1
-             AND EXTRACT(YEAR FROM "holiday_date") = $2
+           WHERE "workspace_id" = $1
+             AND EXTRACT(MONTH FROM "holiday_date") = $2
+             AND EXTRACT(YEAR FROM "holiday_date") = $3
            ORDER BY "holiday_date" ASC`,
+          workspaceId,
           monthParam,
           yearParam
         );
@@ -93,7 +125,9 @@ export class HolidayController {
                   "created_by",
                   "created_at"
            FROM "holidays"
-           ORDER BY "holiday_date" ASC`
+           WHERE "workspace_id" = $1
+           ORDER BY "holiday_date" ASC`,
+          workspaceId
         );
       }
 
@@ -108,7 +142,7 @@ export class HolidayController {
 
       let isMonthLocked = false;
       if (monthParam && yearParam && monthParam >= 1 && monthParam <= 12 && yearParam >= 2000 && yearParam <= 2100) {
-        isMonthLocked = await isMonthPaidAndClosed(monthParam, yearParam);
+        isMonthLocked = await isMonthPaidAndClosed(monthParam, yearParam, workspaceId);
       }
 
       res.json({
@@ -131,6 +165,15 @@ export class HolidayController {
       await ensureAttendanceSchema();
 
       const authUser = req.user!;
+      const workspaceId = await resolveWorkspaceId(authUser.userId);
+      if (!workspaceId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Workspace context not found.' },
+        });
+        return;
+      }
+
       const { date, dates, reason, isPaid } = req.body as {
         date?: string;
         dates?: string[];
@@ -188,15 +231,16 @@ export class HolidayController {
         for (const d of uniqueDates) {
           const newId = randomUUID();
           const rows = (await tx.$queryRawUnsafe(
-            `INSERT INTO "holidays" ("id", "holiday_date", "reason", "is_paid", "created_by", "created_at")
-             VALUES ($1, $2::date, $3, $4, $5, NOW())
-             ON CONFLICT ("holiday_date")
+            `INSERT INTO "holidays" ("id", "workspace_id", "holiday_date", "reason", "is_paid", "created_by", "created_at")
+             VALUES ($1, $2, $3::date, $4, $5, $6, NOW())
+             ON CONFLICT ("workspace_id", "holiday_date")
              DO UPDATE SET
                "reason" = EXCLUDED."reason",
                "is_paid" = EXCLUDED."is_paid",
                "created_by" = EXCLUDED."created_by"
              RETURNING "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date", "reason", "is_paid", "created_by", "created_at"`,
             newId,
+            workspaceId,
             d,
             cleanReason,
             paidFlag,
@@ -222,7 +266,7 @@ export class HolidayController {
       let recalculatedCount = 0;
       for (const periodKey of impactedPeriods) {
         const [y, m] = periodKey.split('|').map(Number);
-        const result = await recalculateSalariesForMonth(m, y);
+        const result = await recalculateSalariesForMonth(m, y, prisma, workspaceId);
         recalculatedCount += result.recalculatedCount;
       }
 
@@ -263,6 +307,14 @@ export class HolidayController {
       await ensureAttendanceSchema();
 
       const authUser = req.user!;
+      const workspaceId = await resolveWorkspaceId(authUser.userId);
+      if (!workspaceId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Workspace context not found.' },
+        });
+        return;
+      }
       const id = String(req.params.id || '').trim();
       const { holidayDate, reason, isPaid } = req.body as {
         holidayDate?: string;
@@ -273,9 +325,10 @@ export class HolidayController {
       const existingRows = (await prisma.$queryRawUnsafe(
         `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date", "reason", "is_paid"
          FROM "holidays"
-         WHERE "id" = $1
+         WHERE "id" = $1 AND "workspace_id" = $2
          LIMIT 1`,
-        id
+        id,
+        workspaceId
       )) as Array<{ id: string; holiday_date: string; reason: string; is_paid: boolean }>;
 
       if (existingRows.length === 0) {
@@ -288,7 +341,7 @@ export class HolidayController {
 
       const existing = existingRows[0];
       const oldPeriodCheck = parseMonthYearFromIso(existing.holiday_date);
-      if (await isMonthPaidAndClosed(oldPeriodCheck.month, oldPeriodCheck.year)) {
+      if (await isMonthPaidAndClosed(oldPeriodCheck.month, oldPeriodCheck.year, workspaceId)) {
         res.status(400).json({
           success: false,
           error: {
@@ -307,7 +360,7 @@ export class HolidayController {
         return;
       }
       const newPeriodCheck = parseMonthYearFromIso(nextDate);
-      if (await isMonthPaidAndClosed(newPeriodCheck.month, newPeriodCheck.year)) {
+      if (await isMonthPaidAndClosed(newPeriodCheck.month, newPeriodCheck.year, workspaceId)) {
         res.status(400).json({
           success: false,
           error: {
@@ -331,7 +384,8 @@ export class HolidayController {
       // Check for duplicate date if date changed
       if (nextDate !== existing.holiday_date) {
         const conflictRows = (await prisma.$queryRawUnsafe(
-          `SELECT "id" FROM "holidays" WHERE "holiday_date" = $1::date AND "id" <> $2 LIMIT 1`,
+          `SELECT "id" FROM "holidays" WHERE "workspace_id" = $1 AND "holiday_date" = $2::date AND "id" <> $3 LIMIT 1`,
+          workspaceId,
           nextDate,
           id
         )) as Array<{ id: string }>;
@@ -349,12 +403,13 @@ export class HolidayController {
          SET "holiday_date" = $1::date,
              "reason" = $2,
              "is_paid" = $3
-         WHERE "id" = $4
+         WHERE "id" = $4 AND "workspace_id" = $5
          RETURNING "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date", "reason", "is_paid", "created_by", "created_at"`,
         nextDate,
         nextReason,
         nextIsPaid,
-        id
+        id,
+        workspaceId
       )) as any[];
 
       const updated = updatedRows[0];
@@ -368,7 +423,7 @@ export class HolidayController {
       let recalculatedCount = 0;
       for (const periodKey of impactedPeriods) {
         const [y, m] = periodKey.split('|').map(Number);
-        const result = await recalculateSalariesForMonth(m, y);
+        const result = await recalculateSalariesForMonth(m, y, prisma, workspaceId);
         recalculatedCount += result.recalculatedCount;
       }
 
@@ -416,14 +471,23 @@ export class HolidayController {
       await ensureAttendanceSchema();
 
       const authUser = req.user!;
+      const workspaceId = await resolveWorkspaceId(authUser.userId);
+      if (!workspaceId) {
+        res.status(403).json({
+          success: false,
+          error: { message: 'Workspace context not found.' },
+        });
+        return;
+      }
       const id = String(req.params.id || '').trim();
 
       const existingRows = (await prisma.$queryRawUnsafe(
         `SELECT "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date"
          FROM "holidays"
-         WHERE "id" = $1
+         WHERE "id" = $1 AND "workspace_id" = $2
          LIMIT 1`,
-        id
+        id,
+        workspaceId
       )) as Array<{ id: string; holiday_date: string }>;
 
       if (existingRows.length === 0) {
@@ -435,7 +499,7 @@ export class HolidayController {
       }
 
       const existingPeriod = parseMonthYearFromIso(existingRows[0].holiday_date);
-      if (await isMonthPaidAndClosed(existingPeriod.month, existingPeriod.year)) {
+      if (await isMonthPaidAndClosed(existingPeriod.month, existingPeriod.year, workspaceId)) {
         res.status(400).json({
           success: false,
           error: {
@@ -447,9 +511,10 @@ export class HolidayController {
 
       const deletedRows = (await prisma.$queryRawUnsafe(
         `DELETE FROM "holidays"
-         WHERE "id" = $1
+         WHERE "id" = $1 AND "workspace_id" = $2
          RETURNING "id", TO_CHAR("holiday_date", 'YYYY-MM-DD') AS "holiday_date", "reason", "is_paid"`,
-        id
+        id,
+        workspaceId
       )) as Array<{ id: string; holiday_date: string; reason: string; is_paid: boolean }>;
 
       if (deletedRows.length === 0) {
@@ -462,7 +527,7 @@ export class HolidayController {
 
       const deleted = deletedRows[0];
       const { month, year } = parseMonthYearFromIso(deleted.holiday_date);
-      const { recalculatedCount } = await recalculateSalariesForMonth(month, year);
+      const { recalculatedCount } = await recalculateSalariesForMonth(month, year, prisma, workspaceId);
 
       await AuditService.log({
         actorId: authUser.userId,
