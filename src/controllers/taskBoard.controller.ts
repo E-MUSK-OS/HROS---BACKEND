@@ -761,6 +761,9 @@ export class TaskBoardController {
         if (Number.isFinite(rawAllotted) && rawAllotted > 720) {
           return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
         }
+        if (Number.isFinite(rawAllotted) && rawAllotted > 0 && Math.round(rawAllotted) % 15 !== 0) {
+          return res.status(400).json({ success: false, error: { message: 'Invalid hours. Only whole numbers or .25 (15m), .50 (30m), .75 (45m) decimals are allowed.' } });
+        }
         const allottedMinutes =
           Number.isFinite(rawAllotted) && rawAllotted > 0 ? Math.min(720, Math.round(rawAllotted)) : null;
 
@@ -1022,6 +1025,15 @@ export class TaskBoardController {
 
       if (!isAssigner && !isAssignee && !isItemAssignee) {
         return res.status(403).json({ success: false, error: { message: 'Only the assigner or item assignee can modify this task' } });
+      }
+
+      const effectiveTaskStatus = computeTaskStatusFromItems(currentItems, task.assignerId);
+      const allApproved = currentItems.length > 0 && currentItems.every((it: any) => Boolean(it.approvedAt));
+      if (new Date(task.dueAt).getTime() <= Date.now() && effectiveTaskStatus === 'COMPLETED' && allApproved) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'This completed and approved task is past its due date and is now view-only' },
+        });
       }
 
       const body = req.body || {};
@@ -1546,6 +1558,9 @@ export class TaskBoardController {
         const rawAddAllotted = typeof body.addItem === 'object' ? Number(body.addItem?.allottedMinutes) : NaN;
         if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 720) {
           return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
+        }
+        if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 && Math.round(rawAddAllotted) % 15 !== 0) {
+          return res.status(400).json({ success: false, error: { message: 'Invalid hours. Only whole numbers or .25 (15m), .50 (30m), .75 (45m) decimals are allowed.' } });
         }
         const itemAllottedMinutes =
           Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 ? Math.min(720, Math.round(rawAddAllotted)) : null;
@@ -2154,6 +2169,18 @@ export class TaskBoardController {
       }
       if (rows[0].assignerId !== ctx.userId) {
         return res.status(403).json({ success: false, message: 'Only the assigner can delete this task' });
+      }
+      const delItems = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT "status"::text AS "status", "isCompleted", "approvedAt" FROM "TaskBoardItem" WHERE "taskId" = $1`,
+        id
+      );
+      const delEffectiveStatus = computeTaskStatusFromItems(delItems, rows[0].assignerId);
+      const delAllApproved = delItems.length > 0 && delItems.every((it: any) => Boolean(it.approvedAt));
+      if (new Date(rows[0].dueAt).getTime() <= Date.now() && delEffectiveStatus === 'COMPLETED' && delAllApproved) {
+        return res.status(403).json({
+          success: false,
+          message: 'This completed and approved task is past its due date and cannot be deleted',
+        });
       }
 
       await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardTask" WHERE "id" = $1`, id);
