@@ -935,9 +935,6 @@ export class TaskBoardController {
     }
 
     for (const [userId, userItems] of byUser.entries()) {
-      const totalAllotted = userItems.reduce((sum, it) => sum + (Number(it.allottedMinutes) || 0), 0);
-      if (totalAllotted <= 0) continue;
-
       const hasStarted = userItems.some(
         (it) => it.status === 'IN_PROGRESS' || it.status === 'COMPLETED' || it.status === 'REVIEW'
       );

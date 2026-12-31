@@ -929,22 +929,23 @@ export class ReportController {
             .sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0] || first.createdAt;
 
         const totalAllottedMinutes = groupItems.reduce((sum, it) => sum + (Number(it.allottedMinutes) || 0), 0);
+        const timer = tbTimerMap.get(first.taskBoardId);
+        const baseSeconds = Number(timer?.accumulatedSeconds || 0);
+        const runningSeconds =
+          timer?.startedAt && !timer?.endedAt
+            ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
+            : 0;
+        const durationSeconds = baseSeconds + runningSeconds;
+
         let timelinessOverride: 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null = null;
         if (totalAllottedMinutes > 0 && groupStatus === TaskStatus.COMPLETED) {
-          const timer = tbTimerMap.get(first.taskBoardId);
-          const baseSeconds = Number(timer?.accumulatedSeconds || 0);
-          const runningSeconds =
-            timer?.startedAt && !timer?.endedAt
-              ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
-              : 0;
-          const elapsedSeconds = baseSeconds + runningSeconds;
           const allottedSeconds = totalAllottedMinutes * 60;
           const completedAfterDue =
             Boolean(first.dueAt && latestCompletedAt) &&
             new Date(latestCompletedAt).getTime() > new Date(first.dueAt).getTime();
-          if (completedAfterDue || elapsedSeconds > allottedSeconds) {
+          if (completedAfterDue || durationSeconds > allottedSeconds) {
             timelinessOverride = 'OVERDUE';
-          } else if (allottedSeconds - elapsedSeconds <= 15 * 60) {
+          } else if (allottedSeconds - durationSeconds <= 15 * 60) {
             timelinessOverride = 'DUE';
           } else {
             timelinessOverride = 'BEFORE_DUE';
@@ -956,6 +957,8 @@ export class ReportController {
           taskBoardId: first.taskBoardId,
           isTaskBoard: true,
           timelinessOverride,
+          durationSeconds,
+          allottedMinutes: totalAllottedMinutes,
           title: displayTitle,
           description: groupItems.map((it) => it.itemText).filter(Boolean).join(', ') || null,
           status: groupStatus,
