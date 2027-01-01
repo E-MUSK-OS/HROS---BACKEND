@@ -207,15 +207,6 @@ async function hydrateTasks(taskRows: any[]) {
         const tr = taskTimers.find((x: any) => x.userId === uid) || null;
         if (allottedMinutes <= 0 && !tr) return null;
 
-        const accSec = Number(tr?.accumulatedSeconds || 0);
-        const isRunning = Boolean(tr?.startedAt && !tr?.endedAt);
-        const runningSec =
-          isRunning && tr?.startedAt
-            ? Math.max(0, Math.floor((nowMs - new Date(tr.startedAt).getTime()) / 1000))
-            : 0;
-        const elapsedSeconds = accSec + runningSec;
-        const allottedSeconds = allottedMinutes * 60;
-
         const userItems = itemsByUser.get(uid) || [];
         const allDone =
           userItems.length > 0 &&
@@ -223,6 +214,25 @@ async function hydrateTasks(taskRows: any[]) {
             (it: any) =>
               it.isCompleted || it.status === 'COMPLETED' || it.status === 'REVIEW'
           );
+
+        const accSec = Number(tr?.accumulatedSeconds || 0);
+        const isRunning = !allDone && Boolean(tr?.startedAt && !tr?.endedAt);
+        let runningSec = 0;
+        if (tr?.startedAt && !tr?.endedAt) {
+          if (isRunning) {
+            runningSec = Math.max(0, Math.floor((nowMs - new Date(tr.startedAt).getTime()) / 1000));
+          } else if (allDone) {
+            const latestDoneMs = userItems
+              .map((it: any) => new Date(it.completedAt || it.updatedAt || 0).getTime())
+              .filter((ms: number) => Number.isFinite(ms) && ms > 0)
+              .sort((a: number, b: number) => b - a)[0];
+            if (latestDoneMs && latestDoneMs >= new Date(tr.startedAt).getTime()) {
+              runningSec = Math.max(0, Math.floor((latestDoneMs - new Date(tr.startedAt).getTime()) / 1000));
+            }
+          }
+        }
+        const elapsedSeconds = accSec + runningSec;
+        const allottedSeconds = allottedMinutes * 60;
 
         let result: 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null = null;
         if (allottedSeconds > 0 && (tr?.startedAt || accSec > 0 || allDone)) {
@@ -315,7 +325,7 @@ export class TaskBoardController {
             ctx.workspaceId
           ),
           prisma.$queryRawUnsafe<any[]>(
-            `SELECT i."id", i."text", i."createdAt"
+            `SELECT i."id", i."text", i."allottedMinutes", i."createdAt"
              FROM "TaskBoardItem" i
              JOIN "TaskBoardTask" t ON t."id" = i."taskId"
              WHERE t."workspaceId" = $1
@@ -326,22 +336,47 @@ export class TaskBoardController {
 
         // Combine TaskBoardTitle + TaskBoardItem ordered earliest-first so first-created spelling wins
         const combined = [
-          ...titleRows.map((r) => ({ id: r.id, text: r.title, createdAt: new Date(r.createdAt) })),
-          ...itemRows.map((r) => ({ id: r.id, text: r.text, createdAt: new Date(r.createdAt) })),
+          ...titleRows.map((r) => ({
+            id: r.id,
+            text: r.title,
+            allottedMinutes: null as number | null,
+            createdAt: new Date(r.createdAt),
+          })),
+          ...itemRows.map((r) => ({
+            id: r.id,
+            text: r.text,
+            allottedMinutes: r.allottedMinutes != null ? Number(r.allottedMinutes) : null,
+            createdAt: new Date(r.createdAt),
+          })),
         ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 
-        const deduped = new Map<string, { id: string; title: string; normalizedTitle: string; createdAt: Date }>();
+        const deduped = new Map<
+          string,
+          {
+            id: string;
+            title: string;
+            normalizedTitle: string;
+            defaultAllottedMinutes: number | null;
+            createdAt: Date;
+          }
+        >();
         for (const entry of combined) {
           const cleaned = cleanTitleText(String(entry.text || ''));
           const norm = normalizeTitle(cleaned);
           if (!norm) continue;
-          if (!deduped.has(norm)) {
+          const mins = Number(entry.allottedMinutes);
+          const validMins = Number.isFinite(mins) && mins > 0 ? mins : null;
+          const existing = deduped.get(norm);
+          if (!existing) {
             deduped.set(norm, {
               id: entry.id,
               title: cleaned,
               normalizedTitle: norm,
+              defaultAllottedMinutes: validMins,
               createdAt: entry.createdAt,
             });
+          } else if (validMins !== null) {
+            existing.defaultAllottedMinutes = validMins;
           }
         }
 

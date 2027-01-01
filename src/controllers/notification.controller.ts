@@ -224,8 +224,7 @@ export class NotificationController {
 
       const unreadTasks = Number(activeLegacyTasksCount || 0) + Number(activeTbCardsRaw?.[0]?.cnt || 0);
       const pendingTbApprovals = Number(pendingTbApprovalsRaw?.[0]?.cnt || 0);
-      const unreadTaskBoardNotifs = Number((unreadTaskBoardNotifsRaw as any)?.[0]?.cnt || 0);
-      const unreadTaskBoard = unreadTaskBoardNotifs + pendingTbApprovals;
+      const unreadTaskBoard = pendingTbApprovals;
       const rawUnreadReports = sumTypes([
         'REPORT_SUBMITTED',
         'REPORT_APPROVED',

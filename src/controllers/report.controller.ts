@@ -931,9 +931,19 @@ export class ReportController {
         const totalAllottedMinutes = groupItems.reduce((sum, it) => sum + (Number(it.allottedMinutes) || 0), 0);
         const timer = tbTimerMap.get(first.taskBoardId);
         const baseSeconds = Number(timer?.accumulatedSeconds || 0);
+        const isFinishedGroup = groupStatus === TaskStatus.COMPLETED || groupStatus === TaskStatus.IN_REVIEW;
         const runningSeconds =
           timer?.startedAt && !timer?.endedAt
-            ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
+            ? !isFinishedGroup
+              ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
+              : Math.max(
+                  0,
+                  Math.floor(
+                    (new Date(latestCompletedAt || latestUpdatedAt).getTime() -
+                      new Date(timer.startedAt).getTime()) /
+                      1000
+                  )
+                )
             : 0;
         const durationSeconds = baseSeconds + runningSeconds;
 
