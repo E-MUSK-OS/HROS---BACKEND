@@ -6,6 +6,7 @@ import { NotificationService } from './notification.service';
 import { config } from '../config';
 import { ensureCalendarSchema } from '../database/ensureCalendarSchema';
 import { TaskBoardController } from '../controllers/taskBoard.controller';
+import { evaluateWorkspaceAutoPriority } from '../services/taskSettings.service';
 
 export class SchedulerService {
   static init(): void {
@@ -17,10 +18,13 @@ export class SchedulerService {
       await this.publishScheduledAnnouncements();
     });
 
-    // Every minute: Check and trigger personal calendar reminders & Task Board reminders
+    // Every minute: Check and trigger personal calendar reminders & Task Board reminders / auto-priority
     cron.schedule('* * * * *', async () => {
       await this.checkDueReminders();
       await TaskBoardController.checkRemindersAndOverdue();
+      await evaluateWorkspaceAutoPriority().catch((e) =>
+        console.error('[SchedulerService] Auto priority escalation error:', e)
+      );
     });
 
     // Every hour: Check upcoming deadlines, expire pending invitations, and evaluate daily birthdays

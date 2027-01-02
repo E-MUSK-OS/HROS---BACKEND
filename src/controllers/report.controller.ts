@@ -541,7 +541,7 @@ export class ReportController {
       await ensureTaskBoardSchema();
       const tbItemRows = userIdsList.length
         ? await prisma.$queryRawUnsafe<any[]>(
-            `SELECT i."id", i."taskId", i."assigneeId", i."status"::text AS "status", i."isCompleted", i."approvedAt", i."completedAt", i."updatedAt", t."dueAt", t."assignerId"
+            `SELECT i."id", i."taskId", i."assigneeId", i."status"::text AS "status", i."isCompleted", i."approvedAt", i."completedAt", i."updatedAt", i."allottedMinutes", t."dueAt", t."assignerId"
              FROM "TaskBoardItem" i
              JOIN "TaskBoardTask" t ON t."id" = i."taskId"
              WHERE i."assigneeId" = ANY($1::text[])`,
@@ -549,7 +549,7 @@ export class ReportController {
           )
         : [];
 
-      const tbGroupedByUserTask = new Map<string, Map<string, { dueAt: any; items: any[] }>>();
+      const tbGroupedByUserTask = new Map<string, Map<string, { taskId: string; dueAt: any; items: any[] }>>();
       for (const row of tbItemRows) {
         if (!row.assigneeId) continue;
         if (isCallerSupervisor && row.assigneeId !== user.userId && row.assignerId !== user.userId) {
@@ -562,22 +562,33 @@ export class ReportController {
         }
         let entry = userTaskMap.get(row.taskId);
         if (!entry) {
-          entry = { dueAt: row.dueAt, items: [] };
+          entry = { taskId: row.taskId, dueAt: row.dueAt, items: [] };
           userTaskMap.set(row.taskId, entry);
         }
         entry.items.push(row);
       }
 
-      const tbReportCounts = userIdsList.length
-        ? await prisma.$queryRawUnsafe<any[]>(
-            `SELECT r."submitterId", COUNT(*)::int AS "cnt"
-             FROM "TaskBoardReport" r
-             WHERE r."submitterId" = ANY($1::text[])
-             GROUP BY r."submitterId"`,
-            userIdsList
-          )
-        : [];
+      const [tbReportCounts, tbTimerRows] = userIdsList.length
+        ? await Promise.all([
+            prisma.$queryRawUnsafe<any[]>(
+              `SELECT r."submitterId", COUNT(*)::int AS "cnt"
+               FROM "TaskBoardReport" r
+               WHERE r."submitterId" = ANY($1::text[])
+               GROUP BY r."submitterId"`,
+              userIdsList
+            ),
+            prisma.$queryRawUnsafe<any[]>(
+              `SELECT "taskId", "userId", "startedAt", "endedAt", "accumulatedSeconds"
+               FROM "TaskBoardUserTimer"
+               WHERE "userId" = ANY($1::text[])`,
+              userIdsList
+            ),
+          ])
+        : [[], []];
       const tbReportCountMap = new Map(tbReportCounts.map((r: any) => [r.submitterId, Number(r.cnt || 0)]));
+      const tbTimerMap = new Map<string, any>(
+        tbTimerRows.map((r: any) => [`${r.userId}:${r.taskId}`, r])
+      );
 
       const now = new Date();
       const todayDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -649,18 +660,41 @@ export class ReportController {
             todo++;
           }
 
-          if (st !== 'COMPLETED' && entry.dueAt) {
-            if (toDayMs(entry.dueAt) < todayDay) {
+          const totalAllottedMinutes = entry.items.reduce(
+            (sum: number, it: any) => sum + (Number(it.allottedMinutes) || 0),
+            0
+          );
+          const timer = tbTimerMap.get(`${u.id}:${entry.taskId}`);
+          const baseSeconds = Number(timer?.accumulatedSeconds || 0);
+          const isFinishedGroup = st === 'COMPLETED' || st === 'REVIEW';
+          const latestDone = entry.items
+            .map((it: any) => it.completedAt || it.updatedAt)
+            .filter(Boolean)
+            .sort((a: any, b: any) => new Date(b).getTime() - new Date(a).getTime())[0];
+          const runningSeconds =
+            timer?.startedAt && !timer?.endedAt
+              ? !isFinishedGroup
+                ? Math.max(0, Math.floor((Date.now() - new Date(timer.startedAt).getTime()) / 1000))
+                : Math.max(
+                    0,
+                    Math.floor(
+                      (new Date(latestDone || Date.now()).getTime() - new Date(timer.startedAt).getTime()) / 1000
+                    )
+                  )
+              : 0;
+          const durationSeconds = baseSeconds + runningSeconds;
+          const exceededAllotted = totalAllottedMinutes > 0 && durationSeconds > totalAllottedMinutes * 60;
+
+          if (st !== 'COMPLETED') {
+            if (exceededAllotted || (entry.dueAt && toDayMs(entry.dueAt) < todayDay)) {
               overdue++;
-            } else {
+            } else if (entry.dueAt) {
               due++;
             }
-          } else if (st === 'COMPLETED' && entry.dueAt) {
-            const latestDone = entry.items
-              .map((it: any) => it.completedAt || it.updatedAt)
-              .filter(Boolean)
-              .sort((a: any, b: any) => new Date(b).getTime() - new Date(a).getTime())[0];
-            if (latestDone && toDayMs(latestDone) > toDayMs(entry.dueAt)) {
+          } else {
+            const completedAfterDue =
+              Boolean(entry.dueAt && latestDone) && toDayMs(latestDone) > toDayMs(entry.dueAt);
+            if (exceededAllotted || completedAfterDue) {
               overdue++;
             }
           }
@@ -948,17 +982,21 @@ export class ReportController {
         const durationSeconds = baseSeconds + runningSeconds;
 
         let timelinessOverride: 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null = null;
-        if (totalAllottedMinutes > 0 && groupStatus === TaskStatus.COMPLETED) {
+        if (totalAllottedMinutes > 0) {
           const allottedSeconds = totalAllottedMinutes * 60;
-          const completedAfterDue =
-            Boolean(first.dueAt && latestCompletedAt) &&
-            new Date(latestCompletedAt).getTime() > new Date(first.dueAt).getTime();
-          if (completedAfterDue || durationSeconds > allottedSeconds) {
+          if (groupStatus === TaskStatus.COMPLETED) {
+            const completedAfterDue =
+              Boolean(first.dueAt && latestCompletedAt) &&
+              new Date(latestCompletedAt).getTime() > new Date(first.dueAt).getTime();
+            if (completedAfterDue || durationSeconds > allottedSeconds) {
+              timelinessOverride = 'OVERDUE';
+            } else if (allottedSeconds - durationSeconds <= 15 * 60) {
+              timelinessOverride = 'DUE';
+            } else {
+              timelinessOverride = 'BEFORE_DUE';
+            }
+          } else if (durationSeconds > allottedSeconds) {
             timelinessOverride = 'OVERDUE';
-          } else if (allottedSeconds - durationSeconds <= 15 * 60) {
-            timelinessOverride = 'DUE';
-          } else {
-            timelinessOverride = 'BEFORE_DUE';
           }
         }
 
@@ -1178,21 +1216,33 @@ export class ReportController {
           priorityDistribution[t.priority]++;
         }
 
+        const timelinessOverride = (t as any).timelinessOverride as 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null | undefined;
         const isActive = t.status !== TaskStatus.COMPLETED && t.status !== TaskStatus.CANCELLED;
-        if (isActive && t.dueDate) {
-          const due = new Date(t.dueDate);
-          if (due < now) {
+        if (isActive) {
+          if (timelinessOverride === 'OVERDUE') {
             overdueTasks++;
-          } else {
-            dueTasks++;
-            if (due >= startOfDay && due <= endOfDay) {
-              dueTodayTasks++;
+          } else if (t.dueDate) {
+            const due = new Date(t.dueDate);
+            if (due < now) {
+              overdueTasks++;
+            } else {
+              dueTasks++;
+              if (due >= startOfDay && due <= endOfDay) {
+                dueTodayTasks++;
+              }
             }
           }
         }
 
         if (t.status === TaskStatus.COMPLETED) {
-          if (!t.dueDate || (t.completedAt && new Date(t.completedAt) <= new Date(t.dueDate))) {
+          if (timelinessOverride === 'OVERDUE') {
+            overdueTasks++;
+          } else if (
+            timelinessOverride === 'BEFORE_DUE' ||
+            timelinessOverride === 'DUE' ||
+            !t.dueDate ||
+            (t.completedAt && new Date(t.completedAt) <= new Date(t.dueDate))
+          ) {
             onTimeCompleted++;
           }
         }
@@ -1228,17 +1278,23 @@ export class ReportController {
         bucket.assigned++;
 
         const todayDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        const timelinessOverrideTrend = (t as any).timelinessOverride as 'BEFORE_DUE' | 'DUE' | 'OVERDUE' | null | undefined;
         const isActiveOverdue = (() => {
-          if (t.status === TaskStatus.COMPLETED || t.status === TaskStatus.CANCELLED || !t.dueDate) {
+          if (t.status === TaskStatus.COMPLETED || t.status === TaskStatus.CANCELLED) {
             return false;
           }
+          if (timelinessOverrideTrend === 'OVERDUE') return true;
+          if (!t.dueDate) return false;
           const due = new Date(t.dueDate);
           const dueDay = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
           return dueDay < todayDay;
         })();
 
         const isCompletedOverdue = (() => {
-          if (t.status !== TaskStatus.COMPLETED || !t.dueDate) return false;
+          if (t.status !== TaskStatus.COMPLETED) return false;
+          if (timelinessOverrideTrend === 'OVERDUE') return true;
+          if (timelinessOverrideTrend === 'BEFORE_DUE' || timelinessOverrideTrend === 'DUE') return false;
+          if (!t.dueDate) return false;
           const done = new Date(t.completedAt || t.updatedAt);
           const due = new Date(t.dueDate);
           const doneDay = new Date(done.getFullYear(), done.getMonth(), done.getDate()).getTime();

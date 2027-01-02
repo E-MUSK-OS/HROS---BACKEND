@@ -6,6 +6,16 @@ import { ensureTaskBoardSchema } from '../database/ensureTaskBoardSchema';
 import { NotificationService } from '../services/notification.service';
 import { SocketService } from '../services/socket.service';
 import { scopedCache } from '../utils/memoryCache';
+import {
+  getWorkspaceTaskSettings,
+  saveWorkspaceTaskSettings,
+  isTaskPriorityLocked,
+  assertTaskLimitsInTx,
+  computeTargetAutoPriority,
+  evaluateWorkspaceAutoPriority,
+  TaskLimitError,
+  type PriorityKey,
+} from '../services/taskSettings.service';
 
 type TaskBoardStatus = 'TO_DO' | 'IN_PROGRESS' | 'REVIEW' | 'REASSIGNED' | 'COMPLETED';
 type TaskBoardPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
@@ -402,7 +412,8 @@ export class TaskBoardController {
       if (!ctx) return;
       await ensureTaskBoardSchema();
 
-      const enriched = await scopedCache.getOrSet(`tb:${ctx.workspaceId}:assignees`, 15_000, async () => {
+      const [enriched, settings] = await Promise.all([
+        scopedCache.getOrSet(`tb:${ctx.workspaceId}:assignees`, 15_000, async () => {
         const [users, itemRows] = await Promise.all([
           prisma.user.findMany({
             where: {
@@ -442,7 +453,9 @@ export class TaskBoardController {
         }
 
         // Group items by (assigneeId, taskId) so each task is counted at most once per person
+        // Also count unfinished items per (assigneeId, priority) to match taskSettings limit checks
         const byUserTask = new Map<string, Map<string, any[]>>();
+        const unfinishedPriorityByUser = new Map<string, { LOW: number; MEDIUM: number; HIGH: number; URGENT: number }>();
         for (const r of itemRows) {
           if (!r.assigneeId) continue;
           let userMap = byUserTask.get(r.assigneeId);
@@ -453,6 +466,19 @@ export class TaskBoardController {
           const arr = userMap.get(r.taskId) || [];
           arr.push(r);
           userMap.set(r.taskId, arr);
+
+          const isFinalCompleted = r.itemStatus === 'COMPLETED' && r.approvedAt !== null && r.approvedAt !== undefined;
+          if (!isFinalCompleted) {
+            let counts = unfinishedPriorityByUser.get(r.assigneeId);
+            if (!counts) {
+              counts = { LOW: 0, MEDIUM: 0, HIGH: 0, URGENT: 0 };
+              unfinishedPriorityByUser.set(r.assigneeId, counts);
+            }
+            const pri = String(r.priority || '').toUpperCase();
+            if (pri === 'LOW' || pri === 'MEDIUM' || pri === 'HIGH' || pri === 'URGENT') {
+              counts[pri] += 1;
+            }
+          }
         }
 
         const nowMs = Date.now();
@@ -512,6 +538,12 @@ export class TaskBoardController {
           return {
             ...u,
             name: u.fullName,
+            unfinishedByPriority: unfinishedPriorityByUser.get(u.id) || {
+              LOW: 0,
+              MEDIUM: 0,
+              HIGH: 0,
+              URGENT: 0,
+            },
             workload: {
               totalPending: pendingTasks.length,
               toDo,
@@ -521,11 +553,23 @@ export class TaskBoardController {
             },
           };
         });
-      });
+      }),
+        getWorkspaceTaskSettings(ctx.workspaceId),
+      ]);
+
+      const priorityLimits = {
+        LOW: settings.limitLow ?? null,
+        MEDIUM: settings.limitMedium ?? null,
+        HIGH: settings.limitHigh ?? null,
+        URGENT: settings.limitUrgent ?? null,
+      };
 
       return res.json({
         success: true,
-        data: enriched,
+        data: enriched.map((member: any) => ({
+          ...member,
+          priorityLimits,
+        })),
       });
     } catch (error) {
       console.error('[TaskBoardController.listAssignees] Error:', error);
@@ -793,14 +837,14 @@ export class TaskBoardController {
           if (!isNaN(d.getTime())) itemDueAt = d;
         }
         const rawAllotted = typeof rawItem === 'object' ? Number(rawItem?.allottedMinutes) : NaN;
-        if (Number.isFinite(rawAllotted) && rawAllotted > 720) {
-          return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
+        if (Number.isFinite(rawAllotted) && rawAllotted > 525600) {
+          return res.status(400).json({ success: false, error: { message: 'Task duration cannot exceed 365 days per item' } });
         }
         if (Number.isFinite(rawAllotted) && rawAllotted > 0 && Math.round(rawAllotted) % 15 !== 0) {
           return res.status(400).json({ success: false, error: { message: 'Invalid hours. Only whole numbers or .25 (15m), .50 (30m), .75 (45m) decimals are allowed.' } });
         }
         const allottedMinutes =
-          Number.isFinite(rawAllotted) && rawAllotted > 0 ? Math.min(720, Math.round(rawAllotted)) : null;
+          Number.isFinite(rawAllotted) && rawAllotted > 0 ? Math.min(525600, Math.round(rawAllotted)) : null;
 
         if (!text) {
           return res.status(400).json({ success: false, error: { message: 'Every checklist item must have text' } });
@@ -872,48 +916,69 @@ export class TaskBoardController {
         validProjectId = proj.id;
       }
 
+      const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+      const effectivePriority = computeTargetAutoPriority(
+        priority as PriorityKey,
+        parsedDueAt,
+        settings
+      );
+
       const primaryAssigneeId = cleanItems[0].assigneeId;
       const taskId = crypto.randomUUID();
-      await prisma.$executeRawUnsafe(
-        `INSERT INTO "TaskBoardTask"
-          ("id", "workspaceId", "titleId", "title", "projectId", "priority", "status", "dueAt", "assignerId", "assigneeId")
-         VALUES ($1, $2, $3, $4, $5, $6::"TaskBoardPriority", 'TO_DO'::"TaskBoardStatus", $7, $8, $9)`,
-        taskId,
-        ctx.workspaceId,
-        canonicalTitleId,
-        storedTitle,
-        validProjectId,
-        priority,
-        parsedDueAt,
-        ctx.userId,
-        primaryAssigneeId
-      );
+      await prisma.$transaction(async (tx) => {
+        await assertTaskLimitsInTx(
+          tx,
+          ctx.workspaceId,
+          settings,
+          cleanItems.map((it) => ({
+            userId: it.assigneeId,
+            priority: effectivePriority as PriorityKey,
+            addCount: 1,
+          }))
+        );
 
-      for (let i = 0; i < cleanItems.length; i++) {
-        await prisma.$executeRawUnsafe(
-          `INSERT INTO "TaskBoardItem"
-            ("id", "taskId", "text", "description", "remark", "assigneeId", "dueAt", "allottedMinutes", "status", "isCompleted", "isHighlighted", "position")
-           VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 'TO_DO'::"TaskBoardStatus", false, false, $8)`,
+        await tx.$executeRawUnsafe(
+          `INSERT INTO "TaskBoardTask"
+            ("id", "workspaceId", "titleId", "title", "projectId", "priority", "basePriority", "status", "dueAt", "assignerId", "assigneeId")
+           VALUES ($1, $2, $3, $4, $5, $6::"TaskBoardPriority", $7::"TaskBoardPriority", 'TO_DO'::"TaskBoardStatus", $8, $9, $10)`,
+          taskId,
+          ctx.workspaceId,
+          canonicalTitleId,
+          storedTitle,
+          validProjectId,
+          effectivePriority,
+          priority,
+          parsedDueAt,
+          ctx.userId,
+          primaryAssigneeId
+        );
+
+        for (let i = 0; i < cleanItems.length; i++) {
+          await tx.$executeRawUnsafe(
+            `INSERT INTO "TaskBoardItem"
+              ("id", "taskId", "text", "description", "remark", "assigneeId", "dueAt", "allottedMinutes", "status", "isCompleted", "isHighlighted", "position")
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 'TO_DO'::"TaskBoardStatus", false, false, $8)`,
+            crypto.randomUUID(),
+            taskId,
+            cleanItems[i].text,
+            cleanItems[i].remark,
+            cleanItems[i].assigneeId,
+            cleanItems[i].dueAt,
+            cleanItems[i].allottedMinutes,
+            i
+          );
+        }
+
+        await tx.$executeRawUnsafe(
+          `INSERT INTO "TaskBoardHistory" ("id", "taskId", "actorId", "action", "toStatus", "toAssigneeId", "changedItems")
+           VALUES ($1, $2, $3, 'CREATED', 'TO_DO', $4, $5::jsonb)`,
           crypto.randomUUID(),
           taskId,
-          cleanItems[i].text,
-          cleanItems[i].remark,
-          cleanItems[i].assigneeId,
-          cleanItems[i].dueAt,
-          cleanItems[i].allottedMinutes,
-          i
+          ctx.userId,
+          primaryAssigneeId,
+          JSON.stringify({ addedItems: cleanItems })
         );
-      }
-
-      await prisma.$executeRawUnsafe(
-        `INSERT INTO "TaskBoardHistory" ("id", "taskId", "actorId", "action", "toStatus", "toAssigneeId", "changedItems")
-         VALUES ($1, $2, $3, 'CREATED', 'TO_DO', $4, $5::jsonb)`,
-        crypto.randomUUID(),
-        taskId,
-        ctx.userId,
-        primaryAssigneeId,
-        JSON.stringify({ addedItems: cleanItems })
-      );
+      });
 
       // Combine notifications per distinct assignee (never notify creator)
       const actor = await prisma.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } });
@@ -928,8 +993,8 @@ export class TaskBoardController {
       for (const [recipientId, assignedItems] of itemsByAssignee.entries()) {
         const msg =
           assignedItems.length === 1
-            ? `${actorName} assigned "${assignedItems[0].text}" in "${displayTitle}" (${priority}) to you.`
-            : `${actorName} assigned ${assignedItems.length} items in "${displayTitle}" (${priority}) to you.`;
+            ? `${actorName} assigned "${assignedItems[0].text}" in "${displayTitle}" (${effectivePriority}) to you.`
+            : `${actorName} assigned ${assignedItems.length} items in "${displayTitle}" (${effectivePriority}) to you.`;
         await sendTaskNotification({
           recipientId,
           actorId: ctx.userId,
@@ -937,7 +1002,7 @@ export class TaskBoardController {
           message: msg,
           type: NotificationType.TASK_ASSIGNED,
           taskId,
-          priority,
+          priority: effectivePriority,
         });
       }
 
@@ -947,7 +1012,10 @@ export class TaskBoardController {
       const createdRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, taskId);
       const [hydrated] = await hydrateTasks(createdRows);
       return res.status(201).json({ success: true, data: hydrated });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof TaskLimitError) {
+        return res.status(error.statusCode).json({ success: false, error: { message: error.message } });
+      }
       console.error('[TaskBoardController.createTask] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to create task' });
     }
@@ -1054,8 +1122,16 @@ export class TaskBoardController {
       const isAssigner = task.assignerId === ctx.userId;
       const isAssignee = task.assigneeId === ctx.userId;
       const isItemAssignee = currentItems.some((it: any) => it.assigneeId === ctx.userId);
+      const isAdminDelete =
+        ctx.role === 'ADMIN' &&
+        Boolean(req.body?.deleteItemId) &&
+        Object.keys(req.body || {}).length === 1;
+      const isAdminPriority =
+        ctx.role === 'ADMIN' &&
+        req.body?.priority !== undefined &&
+        Object.keys(req.body || {}).length === 1;
 
-      if (!isAssigner && !isAssignee && !isItemAssignee) {
+      if (!isAssigner && !isAssignee && !isItemAssignee && !isAdminDelete && !isAdminPriority) {
         return res.status(403).json({ success: false, error: { message: 'Only the assigner or item assignee can modify this task' } });
       }
 
@@ -1167,6 +1243,7 @@ export class TaskBoardController {
           }
 
           let itemNextAssignee = target.assigneeId || nextAssigneeId;
+          const oldItemAssignee = itemNextAssignee;
           if (body.itemAction.assigneeId && body.itemAction.assigneeId !== itemNextAssignee) {
             const member = await verifyWorkspaceMember(body.itemAction.assigneeId, ctx.workspaceId);
             if (!member) {
@@ -1174,6 +1251,16 @@ export class TaskBoardController {
             }
             reassignedFromTo = { from: itemNextAssignee, to: body.itemAction.assigneeId, itemText: target.text };
             itemNextAssignee = body.itemAction.assigneeId;
+          }
+
+          const wasFinalizedApproved = target.status === 'COMPLETED' && Boolean(target.approvedAt);
+          if (wasFinalizedApproved || itemNextAssignee !== oldItemAssignee) {
+            const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+            await prisma.$transaction(async (tx) => {
+              await assertTaskLimitsInTx(tx, ctx.workspaceId, settings, [
+                { userId: itemNextAssignee, priority: nextPriority as PriorityKey, addCount: 1 },
+              ]);
+            });
           }
 
           await prisma.$executeRawUnsafe(
@@ -1228,6 +1315,13 @@ export class TaskBoardController {
           if (!targetMember) {
             return res.status(400).json({ success: false, error: { message: 'Target teammate must belong to your workspace' } });
           }
+
+          const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+          await prisma.$transaction(async (tx) => {
+            await assertTaskLimitsInTx(tx, ctx.workspaceId, settings, [
+              { userId: targetMember.id, priority: nextPriority as PriorityKey, addCount: 1 },
+            ]);
+          });
 
           const existingHistory = Array.isArray(target.forwardHistory) ? target.forwardHistory : [];
           const nextForwardHistory = [
@@ -1474,10 +1568,27 @@ export class TaskBoardController {
         }
 
         if (body.priority !== undefined && body.priority !== task.priority) {
-          if (!isAssigner) return res.status(403).json({ success: false, message: 'Only assigner can edit priority' });
+          if (!isAssigner && ctx.role !== 'ADMIN') return res.status(403).json({ success: false, message: 'Only assigner or admin can edit priority' });
           if (!VALID_PRIORITIES.includes(body.priority)) {
             return res.status(400).json({ success: false, message: 'Invalid priority' });
           }
+          if (await isTaskPriorityLocked(id)) {
+            return res.status(400).json({
+              success: false,
+              error: { message: 'Priority is locked once a task has started and cannot be changed.' },
+            });
+          }
+          const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+          const unfinishedAssignees = currentItems
+            .filter((it: any) => !(it.status === 'COMPLETED' && it.approvedAt))
+            .map((it: any) => ({
+              userId: it.assigneeId || nextAssigneeId,
+              priority: body.priority as PriorityKey,
+              addCount: 1,
+            }));
+          await prisma.$transaction(async (tx) => {
+            await assertTaskLimitsInTx(tx, ctx.workspaceId, settings, unfinishedAssignees);
+          });
           nextPriority = body.priority;
           changedSummary.priority = nextPriority;
         }
@@ -1588,16 +1699,22 @@ export class TaskBoardController {
           if (!isNaN(d.getTime())) itemDueAt = d;
         }
         const rawAddAllotted = typeof body.addItem === 'object' ? Number(body.addItem?.allottedMinutes) : NaN;
-        if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 720) {
-          return res.status(400).json({ success: false, error: { message: 'Task hours cannot exceed 12 hours per item' } });
+        if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 525600) {
+          return res.status(400).json({ success: false, error: { message: 'Task duration cannot exceed 365 days per item' } });
         }
         if (Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 && Math.round(rawAddAllotted) % 15 !== 0) {
           return res.status(400).json({ success: false, error: { message: 'Invalid hours. Only whole numbers or .25 (15m), .50 (30m), .75 (45m) decimals are allowed.' } });
         }
         const itemAllottedMinutes =
-          Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 ? Math.min(720, Math.round(rawAddAllotted)) : null;
+          Number.isFinite(rawAddAllotted) && rawAddAllotted > 0 ? Math.min(525600, Math.round(rawAddAllotted)) : null;
 
         if (text) {
+          const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+          await prisma.$transaction(async (tx) => {
+            await assertTaskLimitsInTx(tx, ctx.workspaceId, settings, [
+              { userId: itemAssigneeId, priority: nextPriority as PriorityKey, addCount: 1 },
+            ]);
+          });
           const isFinishedTask = task.status === 'REVIEW' || task.status === 'COMPLETED';
           const initialItemStatus = isFinishedTask ? 'REASSIGNED' : 'TO_DO';
           await prisma.$executeRawUnsafe(
@@ -1653,6 +1770,14 @@ export class TaskBoardController {
           const member = await verifyWorkspaceMember(body.editItem.assigneeId, ctx.workspaceId);
           if (!member) {
             return res.status(400).json({ success: false, error: { message: 'Assignee must belong to your workspace' } });
+          }
+          if (!(target.status === 'COMPLETED' && target.approvedAt)) {
+            const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+            await prisma.$transaction(async (tx) => {
+              await assertTaskLimitsInTx(tx, ctx.workspaceId, settings, [
+                { userId: body.editItem.assigneeId, priority: nextPriority as PriorityKey, addCount: 1 },
+              ]);
+            });
           }
           reassignedFromTo = { from: nextItemAssignee, to: body.editItem.assigneeId, itemText: body.editItem.text.trim() };
           nextItemAssignee = body.editItem.assigneeId;
@@ -1757,10 +1882,10 @@ export class TaskBoardController {
               error: { message: 'Task hours must be a valid positive number' },
             });
           }
-          if (rawAllotted > 720) {
+          if (rawAllotted > 525600) {
             return res.status(400).json({
               success: false,
-              error: { message: 'Task hours cannot exceed 12 hours' },
+              error: { message: 'Task duration cannot exceed 365 days' },
             });
           }
           nextAllottedMinutes = rawAllotted > 0 ? Math.round(rawAllotted) : null;
@@ -1781,6 +1906,7 @@ export class TaskBoardController {
          SET "titleId" = $1,
              "title" = $2,
              "priority" = $3::"TaskBoardPriority",
+             "basePriority" = CASE WHEN $11::boolean THEN $3::"TaskBoardPriority" ELSE COALESCE("basePriority", $3::"TaskBoardPriority") END,
              "status" = $4::"TaskBoardStatus",
              "dueAt" = $5,
              "assigneeId" = $6,
@@ -1798,7 +1924,8 @@ export class TaskBoardController {
         nextReassignCount,
         nextLastReassignNote,
         nextManualStatusSetById,
-        id
+        id,
+        Boolean(changedSummary.priority)
       );
 
       await TaskBoardController.syncTaskBoardUserTimers(id);
@@ -1953,15 +2080,63 @@ export class TaskBoardController {
         });
       }
 
+      if (changedSummary.dueAt && !(await isTaskPriorityLocked(id))) {
+        await evaluateWorkspaceAutoPriority(ctx.workspaceId);
+      }
+
       scopedCache.invalidatePrefix(`tb:${ctx.workspaceId}:`);
       SocketService.notifyCompany(ctx.workspaceId, 'task_board_updated', { taskId: id });
 
       const updatedRows = await prisma.$queryRawUnsafe<any[]>(`SELECT ${TASK_COLS} FROM "TaskBoardTask" WHERE "id" = $1`, id);
       const [hydrated] = await hydrateTasks(updatedRows);
       return res.json({ success: true, data: hydrated });
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof TaskLimitError) {
+        return res.status(error.statusCode).json({ success: false, error: { message: error.message } });
+      }
       console.error('[TaskBoardController.updateTask] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to update task' });
+    }
+  }
+
+  static async getSettings(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      const settings = await getWorkspaceTaskSettings(ctx.workspaceId);
+      return res.json({ success: true, data: settings });
+    } catch (error: any) {
+      console.error('[TaskBoardController.getSettings] Error:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error?.message || 'Failed to load task settings' },
+      });
+    }
+  }
+
+  static async updateSettings(req: Request, res: Response) {
+    try {
+      const ctx = getWorkspaceContext(req, res);
+      if (!ctx) return;
+      const actor = await prisma.user.findUnique({
+        where: { id: ctx.userId },
+        select: { fullName: true },
+      });
+      const updated = await saveWorkspaceTaskSettings(
+        ctx.workspaceId,
+        { userId: ctx.userId, fullName: actor?.fullName || 'Admin' },
+        req.body
+      );
+      return res.json({ success: true, data: updated });
+    } catch (error: any) {
+      if (error instanceof TaskLimitError) {
+        return res.status(error.statusCode).json({ success: false, error: { message: error.message } });
+      }
+      console.error('[TaskBoardController.updateSettings] Error:', error);
+      return res.status(500).json({
+        success: false,
+        error: { message: error?.message || 'Failed to save task settings' },
+      });
     }
   }
 
@@ -2199,8 +2374,8 @@ export class TaskBoardController {
       if (rows.length === 0) {
         return res.status(404).json({ success: false, message: 'Task not found' });
       }
-      if (rows[0].assignerId !== ctx.userId) {
-        return res.status(403).json({ success: false, message: 'Only the assigner can delete this task' });
+      if (rows[0].assignerId !== ctx.userId && ctx.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, message: 'Only the assigner or admin can delete this task' });
       }
       const delItems = await prisma.$queryRawUnsafe<any[]>(
         `SELECT "status"::text AS "status", "isCompleted", "approvedAt" FROM "TaskBoardItem" WHERE "taskId" = $1`,

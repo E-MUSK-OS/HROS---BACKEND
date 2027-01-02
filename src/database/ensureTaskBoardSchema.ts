@@ -141,6 +141,8 @@ export async function ensureTaskBoardSchema(): Promise<void> {
           CONSTRAINT "TaskBoardReport_taskId_fkey" FOREIGN KEY ("taskId") REFERENCES "TaskBoardTask"("id") ON DELETE CASCADE ON UPDATE CASCADE
         );`,
         `ALTER TABLE "TaskBoardTask" ADD COLUMN IF NOT EXISTS "projectId" TEXT;`,
+        `ALTER TABLE "TaskBoardTask" ADD COLUMN IF NOT EXISTS "basePriority" "TaskBoardPriority";`,
+        `UPDATE "TaskBoardTask" SET "basePriority" = "priority" WHERE "basePriority" IS NULL;`,
         `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "approvedAt" TIMESTAMP(3);`,
         `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "dueAt" TIMESTAMP(3);`,
         `ALTER TABLE "TaskBoardItem" ADD COLUMN IF NOT EXISTS "allottedMinutes" INTEGER;`,
@@ -157,6 +159,39 @@ export async function ensureTaskBoardSchema(): Promise<void> {
           CONSTRAINT "TaskBoardUserTimer_taskId_fkey" FOREIGN KEY ("taskId") REFERENCES "TaskBoardTask"("id") ON DELETE CASCADE ON UPDATE CASCADE
         );`,
         `CREATE UNIQUE INDEX IF NOT EXISTS "TaskBoardUserTimer_taskId_userId_key" ON "TaskBoardUserTimer"("taskId", "userId");`,
+        `CREATE TABLE IF NOT EXISTS "TaskBoardSettings" (
+          "id" TEXT NOT NULL,
+          "workspaceId" TEXT NOT NULL,
+          "lowToMediumValue" INTEGER,
+          "lowToMediumUnit" TEXT DEFAULT 'HOURS',
+          "mediumToHighValue" INTEGER,
+          "mediumToHighUnit" TEXT DEFAULT 'HOURS',
+          "highToUrgentValue" INTEGER,
+          "highToUrgentUnit" TEXT DEFAULT 'HOURS',
+          "limitLow" INTEGER,
+          "limitMedium" INTEGER,
+          "limitHigh" INTEGER,
+          "limitUrgent" INTEGER,
+          "updatedById" TEXT,
+          "updatedByName" TEXT,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "TaskBoardSettings_pkey" PRIMARY KEY ("id")
+        );`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS "TaskBoardSettings_workspaceId_key" ON "TaskBoardSettings"("workspaceId");`,
+        `ALTER TABLE "TaskBoardSettings" ADD COLUMN IF NOT EXISTS "lowToMediumDaysValue" INTEGER;`,
+        `ALTER TABLE "TaskBoardSettings" ADD COLUMN IF NOT EXISTS "mediumToHighDaysValue" INTEGER;`,
+        `ALTER TABLE "TaskBoardSettings" ADD COLUMN IF NOT EXISTS "highToUrgentDaysValue" INTEGER;`,
+        `CREATE TABLE IF NOT EXISTS "TaskBoardAutoPriorityAlertLog" (
+          "id" TEXT NOT NULL,
+          "taskId" TEXT NOT NULL,
+          "priority" "TaskBoardPriority" NOT NULL,
+          "sentAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "TaskBoardAutoPriorityAlertLog_pkey" PRIMARY KEY ("id"),
+          CONSTRAINT "TaskBoardAutoPriorityAlertLog_taskId_fkey" FOREIGN KEY ("taskId") REFERENCES "TaskBoardTask"("id") ON DELETE CASCADE ON UPDATE CASCADE
+        );`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS "TaskBoardAutoPriorityAlertLog_taskId_priority_key"
+          ON "TaskBoardAutoPriorityAlertLog"("taskId", "priority");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardTask_projectId_idx" ON "TaskBoardTask"("projectId");`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardTask_workspaceId_createdAt_idx" ON "TaskBoardTask"("workspaceId", "createdAt" DESC);`,
         `CREATE INDEX IF NOT EXISTS "TaskBoardItem_taskId_assigneeId_idx" ON "TaskBoardItem"("taskId", "assigneeId");`,
