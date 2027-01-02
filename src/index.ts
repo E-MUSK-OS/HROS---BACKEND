@@ -8,6 +8,8 @@ import { config, isAllowedOrigin } from './config';
 import routes from './routes';
 import { errorHandler } from './middlewares/error.middleware';
 import { apiLimiter } from './middlewares/rateLimiter.middleware';
+import { requireAuth } from './middlewares/auth.middleware';
+import { NotificationController } from './controllers/notification.controller';
 import { SocketService } from './services/socket.service';
 import { SchedulerService } from './services/scheduler.service';
 import { EmailService } from './services/email.service';
@@ -72,6 +74,12 @@ app.get('/api/health', (_req, res) => {
 
 // Mount REST API with global rate limiter
 app.use('/api/v1', apiLimiter, routes);
+
+// Web Push alias routes (rewritten from frontend /api/push/*)
+app.get('/api/push/public-key', NotificationController.getVapidPublicKey);
+app.post('/api/push/subscribe', requireAuth, NotificationController.subscribePush);
+app.post('/api/push/unsubscribe', requireAuth, NotificationController.unsubscribePush);
+app.post('/api/push/test', requireAuth, NotificationController.sendTestPush);
 
 // 404 handler for undefined endpoints
 app.use((req, res) => {

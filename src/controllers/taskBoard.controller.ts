@@ -1202,8 +1202,8 @@ export class TaskBoardController {
           notifTitle = 'Item Reassigned';
           notifMessage = `${actorName} reassigned "${target.text}" in "${nextTitle}": ${note}`;
         } else if (iAct === 'FORWARD') {
-          if (!isTargetAssignee) {
-            return res.status(403).json({ success: false, error: { message: 'Only this item’s current assignee can forward it' } });
+          if (!isTargetAssignee && !isAssigner && ctx.role !== 'ADMIN') {
+            return res.status(403).json({ success: false, error: { message: 'Only this item’s assignee, assigner, or admin can forward it' } });
           }
           if (target.status !== 'TO_DO') {
             return res.status(400).json({ success: false, error: { message: 'Started or completed items cannot be forwarded' } });
@@ -1676,7 +1676,7 @@ export class TaskBoardController {
       }
 
       if (body.deleteItemId) {
-        if (!isAssigner) return res.status(403).json({ success: false, error: { message: 'Only assigner can delete items' } });
+        if (!isAssigner && ctx.role !== 'ADMIN') return res.status(403).json({ success: false, error: { message: 'Only assigner or admin can delete items' } });
         const target = currentItems.find((it: any) => it.id === body.deleteItemId);
         if (target) {
           await prisma.$executeRawUnsafe(`DELETE FROM "TaskBoardItem" WHERE "id" = $1`, target.id);
